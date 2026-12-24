@@ -1,6 +1,7 @@
 # Builds Kdenlive for WebAssembly and publishes it to the gh-pages branch.
 #
 # The repository root must contain the source package: scripts/, patches/, compat/, web/ and test/.
+# The scripts are run with bash explicitly, so they do not need the executable flag.
 #
 # The build is split into three stages whose results are cached. A stage runs only if one of its inputs
 # has changed, so changes in web/ only require packaging. Each stage has to finish within the limit of
@@ -183,7 +184,7 @@ jobs:
         if: steps.sources.outputs.cache-hit != 'true'
         run: |
           for attempt in 1 2 3; do
-            if scripts/00-fetch.sh; then exit 0; fi
+            if bash scripts/00-fetch.sh; then exit 0; fi
             echo "::warning::Download attempt $attempt failed."
             # Incomplete checkouts would be mistaken for complete ones.
             rm -rf src qt emsdk
@@ -206,7 +207,7 @@ jobs:
           mkdir -p logs
           for step in $STEPS; do
             echo "::group::$step"
-            "scripts/$step.sh" 2>&1 | tee "logs/step-$step.log"
+            bash "scripts/$step.sh" 2>&1 | tee "logs/step-$step.log"
             echo "::endgroup::"
             # Some scripts report a failed component only in their output.
             if grep -E '^(FAIL|CONF) ' "logs/step-$step.log"; then
@@ -357,7 +358,7 @@ jobs:
         env:
           GZ: 9
         run: |
-          scripts/60-package.sh quick
+          bash scripts/60-package.sh quick
           # The GPL requires access to the corresponding source code.
           printf 'Source code of this build:\n%s/%s/tree/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > dist/SOURCE.txt
           # Do not process the files with Jekyll.
