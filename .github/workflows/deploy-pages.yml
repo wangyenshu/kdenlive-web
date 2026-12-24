@@ -1,0 +1,425 @@
+# Builds Kdenlive for WebAssembly and publishes it to the gh-pages branch.
+#
+# The repository root must contain the source package: scripts/, patches/, compat/, web/ and test/.
+#
+# The build is split into three stages whose results are cached. A stage runs only if one of its inputs
+# has changed, so changes in web/ only require packaging. Each stage has to finish within the limit of
+# six hours for a job on a GitHub-hosted runner.
+#
+#   toolchain     Qt for WebAssembly, host tools, QProcess replacement
+#   libraries     codecs, FFmpeg, frei0r, MLT, KDE Frameworks, KDDockWidgets
+#   application   Kdenlive and the final link
+
+name: Build and deploy
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - scripts/**
+      - patches/**
+      - compat/**
+      - web/**
+      - test/plainhost.mjs
+      - .github/workflows/deploy-pages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-pages
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Increase this number to discard all caches.
+  CACHE_VERSION: 1
+  # The path lists are part of the cache identity and must be the same for saving and restoring.
+  SOURCES_PATHS: |
+    src
+    qt
+    emsdk
+  TOOLCHAIN_PATHS: |
+    wasm
+    host
+  LIBRARIES_PATHS: |
+    wasm
+    host
+    build/frei0r/plugins.txt
+  APPLICATION_PATHS: |
+    build/kdenlive/bin
+    build/vfs
+    src/kdenlive-26.12.0/data/icons/sc-apps-kdenlive.svg
+
+jobs:
+  plan:
+    name: Determine outdated stages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sources-key: ${{ steps.keys.outputs.sources }}
+      toolchain-key: ${{ steps.keys.outputs.toolchain }}
+      libraries-key: ${{ steps.keys.outputs.libraries }}
+      application-key: ${{ steps.keys.outputs.application }}
+      build-toolchain: ${{ steps.stages.outputs.toolchain }}
+      build-libraries: ${{ steps.stages.outputs.libraries }}
+      build-application: ${{ steps.stages.outputs.application }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Compute the cache keys
+        id: keys
+        env:
+          SOURCES: ${{ hashFiles('scripts/00-fetch.sh', 'scripts/env.sh', 'patches/**') }}
+          TOOLCHAIN: ${{ hashFiles('scripts/00-fetch.sh', 'scripts/env.sh', 'scripts/05-host-tools.sh', 'scripts/10-qt.sh', 'scripts/12-process.sh', 'compat/process/**', 'patches/qt*.patch', 'patches/extra-cmake-modules.patch', 'patches/kcoreaddons.patch') }}
+          LIBRARIES: ${{ hashFiles('scripts/20-media.sh', 'scripts/30-frei0r.sh', 'scripts/32-mlt.sh', 'scripts/34-programs.sh', 'scripts/40-frameworks.sh', 'scripts/45-kddockwidgets.sh', 'compat/**', '!compat/fonts/**', '!compat/fonts.conf', 'patches/**', '!patches/kdenlive-*.patch') }}
+          APPLICATION: ${{ hashFiles('scripts/50-kdenlive.sh', 'scripts/60-package.sh', 'compat/fonts/**', 'compat/fonts.conf', 'patches/kdenlive-*.patch') }}
+        run: |
+          # The key of each stage includes the key of the previous one.
+          key() { printf '%s-v%s-%s' "$1" "$CACHE_VERSION" "$(printf '%s ' "${@:2}" | sha256sum | cut -c1-20)"; }
+          for value in "$SOURCES" "$TOOLCHAIN" "$LIBRARIES" "$APPLICATION"; do
+            [ -n "$value" ] || { echo "::error::Source files are missing. Copy the contents of the source package to the repository root."; exit 1; }
+          done
+          sources=$(key sources "$SOURCES")
+          toolchain=$(key toolchain "$TOOLCHAIN")
+          libraries=$(key libraries "$toolchain" "$LIBRARIES")
+          application=$(key application "$libraries" "$APPLICATION")
+          printf '%s\n' "sources=$sources" "toolchain=$toolchain" "libraries=$libraries" "application=$application" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Look up the toolchain
+        id: toolchain
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.TOOLCHAIN_PATHS }}
+          key: ${{ steps.keys.outputs.toolchain }}
+          lookup-only: true
+
+      - name: Look up the libraries
+        id: libraries
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.LIBRARIES_PATHS }}
+          key: ${{ steps.keys.outputs.libraries }}
+          lookup-only: true
+
+      - name: Look up the application
+        id: application
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.APPLICATION_PATHS }}
+          key: ${{ steps.keys.outputs.application }}
+          lookup-only: true
+
+      - name: Select the stages to build
+        id: stages
+        env:
+          HAVE_TOOLCHAIN: ${{ steps.toolchain.outputs.cache-hit }}
+          HAVE_LIBRARIES: ${{ steps.libraries.outputs.cache-hit }}
+          HAVE_APPLICATION: ${{ steps.application.outputs.cache-hit }}
+        run: |
+          toolchain=false libraries=false application=false
+          if [ "$HAVE_APPLICATION" != true ]; then
+            application=true
+            if [ "$HAVE_LIBRARIES" != true ]; then
+              libraries=true
+              if [ "$HAVE_TOOLCHAIN" != true ]; then toolchain=true; fi
+            fi
+          fi
+          printf '%s\n' "toolchain=$toolchain" "libraries=$libraries" "application=$application" | tee -a "$GITHUB_OUTPUT"
+
+  toolchain:
+    name: Toolchain
+    needs: plan
+    if: needs.plan.outputs.build-toolchain == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - &checkout
+        name: Check out the repository
+        uses: actions/checkout@v7
+
+      - &system
+        name: Prepare the runner
+        run: |
+          # The build needs more disk space than a runner has available by default.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          # The final link exceeds the memory of runners for private repositories.
+          sudo fallocate -l 10G /swapfile-build
+          sudo chmod 600 /swapfile-build
+          sudo mkswap /swapfile-build
+          sudo swapon /swapfile-build
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            autoconf automake bison build-essential flex gettext git gperf libegl-dev libfontconfig1 libgl-dev \
+            libtool libvulkan-dev libxkbcommon-dev libxml2-utils nasm ninja-build pkg-config shared-mime-info
+          df -h /
+          free -h
+
+      - &python
+        name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - &python-packages
+        name: Install the Python packages
+        run: pip install --disable-pip-version-check 'cmake==3.31.*' aqtinstall lxml meson
+
+      - &restore-sources
+        name: Restore the sources
+        id: sources
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.SOURCES_PATHS }}
+          key: ${{ needs.plan.outputs.sources-key }}
+
+      - &fetch-sources
+        name: Download the sources
+        if: steps.sources.outputs.cache-hit != 'true'
+        run: |
+          for attempt in 1 2 3; do
+            if scripts/00-fetch.sh; then exit 0; fi
+            echo "::warning::Download attempt $attempt failed."
+            # Incomplete checkouts would be mistaken for complete ones.
+            rm -rf src qt emsdk
+            sleep 60
+          done
+          exit 1
+
+      - &save-sources
+        name: Save the sources
+        if: steps.sources.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.SOURCES_PATHS }}
+          key: ${{ needs.plan.outputs.sources-key }}
+
+      - name: Build the toolchain
+        env:
+          STEPS: 10-qt 05-host-tools 12-process
+        run: &run-steps |
+          mkdir -p logs
+          for step in $STEPS; do
+            echo "::group::$step"
+            "scripts/$step.sh" 2>&1 | tee "logs/step-$step.log"
+            echo "::endgroup::"
+            # Some scripts report a failed component only in their output.
+            if grep -E '^(FAIL|CONF) ' "logs/step-$step.log"; then
+              echo "::error::$step failed. See the build-logs artifact."
+              exit 1
+            fi
+          done
+
+      - name: Verify the toolchain
+        env:
+          # Not every script stops at an error, so check the results before they are cached.
+          FILES: >-
+            wasm/lib/libQt6Core.a wasm/lib/libQt6Widgets.a wasm/lib/libQt6Svg.a wasm/lib/libQt6ShaderTools.a
+            wasm/lib/libQt6Quick.a wasm/lib/libQt6QuickWidgets.a wasm/lib/libQt6QuickControls2.a
+            wasm/lib/libQt6Multimedia.a wasm/lib/libQt6NetworkAuth.a wasm/plugins/imageformats/libqwebp.a
+            wasm/lib/libwasm_process.a host/share/ECM/cmake/ECMConfig.cmake
+            host/lib/cmake/KF6Package/KF6PackageToolsTargets.cmake host/lib/cmake/qrcAlias
+        run: &verify-files |
+          for file in $FILES; do
+            test -s "$file" || { echo "::error::$file is missing."; exit 1; }
+          done
+
+      - name: Save the toolchain
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.TOOLCHAIN_PATHS }}
+          key: ${{ needs.plan.outputs.toolchain-key }}
+
+      - &upload-logs
+        name: Upload the logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs-${{ github.job }}-${{ github.run_attempt }}
+          path: logs
+          retention-days: 7
+
+  libraries:
+    name: Libraries
+    needs: [plan, toolchain]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.build-libraries == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - *checkout
+      - *system
+      - *python
+      - *python-packages
+      - *restore-sources
+      - *fetch-sources
+      - *save-sources
+
+      - name: Restore the toolchain
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.TOOLCHAIN_PATHS }}
+          key: ${{ needs.plan.outputs.toolchain-key }}
+          fail-on-cache-miss: true
+
+      - name: Build the libraries
+        env:
+          STEPS: 20-media 30-frei0r 32-mlt 34-programs 40-frameworks 45-kddockwidgets
+        run: *run-steps
+
+      - name: Verify the libraries
+        env:
+          FILES: >-
+            wasm/lib/libavcodec.a wasm/lib/libavfilter.a wasm/lib/libx264.a wasm/lib/libass.a wasm/lib/libvidstab.a
+            wasm/lib/librubberband.a wasm/lib/libfrei0r_static.a wasm/lib/libmlt-7.a wasm/lib/libmltavformat.a
+            wasm/lib/libmltqt6.a wasm/lib/libwasm_programs.a wasm/lib/libkio_file.a wasm/lib/libKF6KIOWidgets.a
+            wasm/lib/libKF6NewStuffWidgets.a wasm/lib/libKF6PurposeWidgets.a wasm/lib/libkddockwidgets-qt6.a
+            wasm/lib/kdestyle/libbreeze6.a wasm/lib/kdestyle/libsonnetquickplugin.a build/frei0r/plugins.txt
+        run: *verify-files
+
+      - name: Save the libraries
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.LIBRARIES_PATHS }}
+          key: ${{ needs.plan.outputs.libraries-key }}
+
+      - *upload-logs
+
+  application:
+    name: Application
+    needs: [plan, libraries]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.build-application == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - *checkout
+      - *system
+      - *python
+      - *python-packages
+      - *restore-sources
+      - *fetch-sources
+      - *save-sources
+
+      - name: Restore the libraries
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.LIBRARIES_PATHS }}
+          key: ${{ needs.plan.outputs.libraries-key }}
+          fail-on-cache-miss: true
+
+      - name: Build Kdenlive
+        env:
+          STEPS: 50-kdenlive 60-package
+          LINK_EXTRA: -O2
+          # The publish job compresses the program again with the highest level.
+          GZ: 1
+        run: *run-steps
+
+      - name: Verify the application
+        env:
+          FILES: >-
+            dist/kdenlive.wasm.gz dist/kdenlive.data.gz dist/kdenlive.js dist/qtloader.js dist/kdenlive.svg dist/index.html
+            build/vfs/usr/share/kdenlive build/vfs/usr/share/mlt-7
+        run: *verify-files
+
+      - name: Save the application
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.APPLICATION_PATHS }}
+          key: ${{ needs.plan.outputs.application-key }}
+
+      - *upload-logs
+
+  publish:
+    name: Publish
+    needs: [plan, application]
+    if: ${{ !cancelled() && !failure() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - *checkout
+
+      - name: Restore the application
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.APPLICATION_PATHS }}
+          key: ${{ needs.plan.outputs.application-key }}
+          fail-on-cache-miss: true
+
+      - name: Package the application
+        env:
+          GZ: 9
+        run: |
+          scripts/60-package.sh quick
+          # The GPL requires access to the corresponding source code.
+          printf 'Source code of this build:\n%s/%s/tree/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > dist/SOURCE.txt
+          # Do not process the files with Jekyll.
+          touch dist/.nojekyll
+          if [ -n "$(find dist -type f -size +99M -print)" ]; then
+            echo "::error::GitHub does not accept files larger than 100 MB."
+            exit 1
+          fi
+
+      - name: Test the application in Chrome
+        working-directory: test
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: 1
+        run: |
+          npm install --no-save --no-audit --no-fund playwright
+          # Hosts the application without isolation headers, as GitHub Pages does.
+          node plainhost.mjs | tee result.txt
+          grep -q '^plain host: \[true,"1"' result.txt || { echo "::error::The application did not start."; exit 1; }
+
+      - name: Push to the gh-pages branch
+        working-directory: dist
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          remote="${GITHUB_SERVER_URL/:\/\//://x-access-token:$GITHUB_TOKEN@}/$GITHUB_REPOSITORY.git"
+          git init --quiet --initial-branch=gh-pages
+          status=0
+          git ls-remote --exit-code --heads "$remote" gh-pages > /dev/null || status=$?
+          case $status in
+            0)
+              # Keep the custom domain, which GitHub stores in this file.
+              git fetch --quiet --depth=1 "$remote" gh-pages
+              if domain=$(git show FETCH_HEAD:CNAME 2> /dev/null); then printf '%s\n' "$domain" > CNAME; fi
+              ;;
+            2)
+              echo "The gh-pages branch does not exist and will be created."
+              ;;
+            *)
+              echo "::error::The repository could not be read."
+              exit "$status"
+              ;;
+          esac
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add --all
+          git commit --quiet --message "Deploy $GITHUB_SHA"
+          # The branch holds a single commit. Keeping every version would add about 55 MB per deployment.
+          git push --quiet --force "$remote" gh-pages
+
+      - name: Request a Pages build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Pushes with the workflow token do not trigger a Pages build.
+          if branch=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq '.source.branch' 2> /dev/null); then
+            if [ "$branch" = gh-pages ]; then
+              gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
+              url=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq '.html_url')
+              echo "Published at $url" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning::GitHub Pages does not use the gh-pages branch. Select it in Settings > Pages."
+            fi
+          else
+            echo "::warning::GitHub Pages is not enabled. In Settings > Pages, select 'Deploy from a branch', the branch gh-pages and the folder / (root)."
+          fi
