@@ -3,13 +3,17 @@
 # The repository root must contain the source package: scripts/, patches/, compat/, web/ and test/.
 # The scripts are run with bash explicitly, so they do not need the executable flag.
 #
-# The build is split into three stages whose results are cached. A stage runs only if one of its inputs
-# has changed, so changes in web/ only require packaging. Each stage has to finish within the limit of
-# six hours for a job on a GitHub-hosted runner.
+# The build is split into stages whose results are cached as soon as they are complete. A stage runs only
+# if one of its inputs has changed, so changes in web/ only require packaging, and a build that failed
+# continues with the first incomplete stage. Each job has to finish within the limit of six hours for
+# GitHub-hosted runners.
 #
-#   toolchain     Qt for WebAssembly, host tools, QProcess replacement
-#   libraries     codecs, FFmpeg, frei0r, MLT, KDE Frameworks, KDDockWidgets
-#   application   Kdenlive and the final link
+#   job           stage         content
+#   toolchain     qt            Qt for WebAssembly
+#                 toolchain     host tools, QProcess replacement
+#   libraries     media         codecs, FFmpeg, frei0r, MLT
+#                 libraries     KDE Frameworks, KDDockWidgets
+#   application   application   Kdenlive and the final link
 
 name: Build and deploy
 
@@ -44,9 +48,11 @@ env:
     src
     qt
     emsdk
+  QT_PATHS: wasm
   TOOLCHAIN_PATHS: |
     wasm
     host
+  # Also used for the media stage.
   LIBRARIES_PATHS: |
     wasm
     host
@@ -63,7 +69,9 @@ jobs:
     timeout-minutes: 10
     outputs:
       sources-key: ${{ steps.keys.outputs.sources }}
+      qt-key: ${{ steps.keys.outputs.qt }}
       toolchain-key: ${{ steps.keys.outputs.toolchain }}
+      media-key: ${{ steps.keys.outputs.media }}
       libraries-key: ${{ steps.keys.outputs.libraries }}
       application-key: ${{ steps.keys.outputs.application }}
       build-toolchain: ${{ steps.stages.outputs.toolchain }}
@@ -77,20 +85,24 @@ jobs:
         id: keys
         env:
           SOURCES: ${{ hashFiles('scripts/00-fetch.sh', 'scripts/env.sh', 'patches/**') }}
-          TOOLCHAIN: ${{ hashFiles('scripts/00-fetch.sh', 'scripts/env.sh', 'scripts/05-host-tools.sh', 'scripts/10-qt.sh', 'scripts/12-process.sh', 'compat/process/**', 'patches/qt*.patch', 'patches/extra-cmake-modules.patch', 'patches/kcoreaddons.patch') }}
-          LIBRARIES: ${{ hashFiles('scripts/20-media.sh', 'scripts/30-frei0r.sh', 'scripts/32-mlt.sh', 'scripts/34-programs.sh', 'scripts/40-frameworks.sh', 'scripts/45-kddockwidgets.sh', 'compat/**', '!compat/fonts/**', '!compat/fonts.conf', 'patches/**', '!patches/kdenlive-*.patch') }}
+          QT: ${{ hashFiles('scripts/00-fetch.sh', 'scripts/env.sh', 'scripts/10-qt.sh', 'patches/qt*.patch') }}
+          TOOLCHAIN: ${{ hashFiles('scripts/05-host-tools.sh', 'scripts/12-process.sh', 'compat/process/**', 'patches/extra-cmake-modules.patch', 'patches/kcoreaddons.patch') }}
+          MEDIA: ${{ hashFiles('scripts/20-media.sh', 'scripts/30-frei0r.sh', 'scripts/32-mlt.sh', 'scripts/34-programs.sh', 'compat/**', '!compat/fonts/**', '!compat/fonts.conf', 'patches/**', '!patches/kdenlive-*.patch') }}
+          LIBRARIES: ${{ hashFiles('scripts/40-frameworks.sh', 'scripts/45-kddockwidgets.sh') }}
           APPLICATION: ${{ hashFiles('scripts/50-kdenlive.sh', 'scripts/60-package.sh', 'compat/fonts/**', 'compat/fonts.conf', 'patches/kdenlive-*.patch') }}
         run: |
           # The key of each stage includes the key of the previous one.
           key() { printf '%s-v%s-%s' "$1" "$CACHE_VERSION" "$(printf '%s ' "${@:2}" | sha256sum | cut -c1-20)"; }
-          for value in "$SOURCES" "$TOOLCHAIN" "$LIBRARIES" "$APPLICATION"; do
+          for value in "$SOURCES" "$QT" "$TOOLCHAIN" "$MEDIA" "$LIBRARIES" "$APPLICATION"; do
             [ -n "$value" ] || { echo "::error::Source files are missing. Copy the contents of the source package to the repository root."; exit 1; }
           done
           sources=$(key sources "$SOURCES")
-          toolchain=$(key toolchain "$TOOLCHAIN")
-          libraries=$(key libraries "$toolchain" "$LIBRARIES")
+          qt=$(key qt "$QT")
+          toolchain=$(key toolchain "$qt" "$TOOLCHAIN")
+          media=$(key media "$toolchain" "$MEDIA")
+          libraries=$(key libraries "$media" "$LIBRARIES")
           application=$(key application "$libraries" "$APPLICATION")
-          printf '%s\n' "sources=$sources" "toolchain=$toolchain" "libraries=$libraries" "application=$application" | tee -a "$GITHUB_OUTPUT"
+          printf '%s\n' "sources=$sources" "qt=$qt" "toolchain=$toolchain" "media=$media" "libraries=$libraries" "application=$application" | tee -a "$GITHUB_OUTPUT"
 
       - name: Look up the toolchain
         id: toolchain
@@ -154,10 +166,11 @@ jobs:
           sudo chmod 600 /swapfile-build
           sudo mkswap /swapfile-build
           sudo swapon /swapfile-build
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends \
-            autoconf automake bison build-essential flex gettext git gperf libegl-dev libfontconfig1 libgl-dev \
-            libtool libvulkan-dev libxkbcommon-dev libxml2-utils nasm ninja-build pkg-config shared-mime-info
+          sudo apt-get update -q -o Acquire::Retries=3
+          sudo apt-get install -y -q -o Acquire::Retries=3 --no-install-recommends \
+            autoconf automake bison build-essential flex gettext git gperf libdbus-1-3 libegl-dev libfontconfig1 \
+            libgl-dev libmount-dev libtool libvulkan-dev libxkbcommon-dev libxml2-utils nasm ninja-build pkg-config \
+            shared-mime-info
           df -h /
           free -h
 
@@ -206,35 +219,76 @@ jobs:
           path: ${{ env.SOURCES_PATHS }}
           key: ${{ needs.plan.outputs.sources-key }}
 
-      - name: Build the toolchain
+      - name: Restore Qt
+        id: qt
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.QT_PATHS }}
+          key: ${{ needs.plan.outputs.qt-key }}
+
+      - name: Build Qt
+        if: steps.qt.outputs.cache-hit != 'true'
         env:
-          STEPS: 10-qt 05-host-tools 12-process
+          STEPS: 10-qt
         run: &run-steps |
           mkdir -p logs
           for step in $STEPS; do
+            touch logs/start
             echo "::group::$step"
-            bash "scripts/$step.sh" 2>&1 | tee "logs/step-$step.log"
+            status=0
+            bash "scripts/$step.sh" 2>&1 | tee "logs/step-$step.log" || status=$?
             echo "::endgroup::"
             # Some scripts report a failed component only in their output.
-            if grep -E '^(FAIL|CONF) ' "logs/step-$step.log"; then
-              echo "::error::$step failed. See the build-logs artifact."
-              exit 1
+            failed=$(sed -nE -e 's/^(FAIL|CONF) //p' -e 's/^ninja: (build stopped|error):.*/ninja/p' "logs/step-$step.log" | tr ' ' '-')
+            if [ "$status" -eq 0 ] && [ -z "$failed" ]; then continue; fi
+
+            # Show the cause here. Failures after the first one are often consequences of it.
+            first=${failed%%$'\n'*}
+            log=$(find logs -name "$first.log" -o -name "kf-$first.log" | head -n 1)
+            if [ -z "$log" ]; then
+              log=$(find logs -name '*.log' ! -name 'step-*' -newer logs/start -printf '%T@ %p\n' | sort -n | tail -n 1 | cut -d' ' -f2)
             fi
+            log=${log:-logs/step-$step.log}
+            echo "Errors in $log:"
+            grep -nE -A 8 'CMake Error|rror:|FAILED:|undefined symbol' "$log" | cut -c1-300 | head -n 80 || true
+            echo "End of $log:"
+            tail -n 40 "$log" | cut -c1-300
+            echo "::error::$step failed${failed:+: ${failed//$'\n'/, }}. The build-logs artifact contains the complete output."
+            exit 1
           done
 
-      - name: Verify the toolchain
+      - name: Verify Qt
+        if: steps.qt.outputs.cache-hit != 'true'
         env:
           # Not every script stops at an error, so check the results before they are cached.
           FILES: >-
-            wasm/lib/libQt6Core.a wasm/lib/libQt6Widgets.a wasm/lib/libQt6Svg.a wasm/lib/libQt6ShaderTools.a
-            wasm/lib/libQt6Quick.a wasm/lib/libQt6QuickWidgets.a wasm/lib/libQt6QuickControls2.a
-            wasm/lib/libQt6Multimedia.a wasm/lib/libQt6NetworkAuth.a wasm/plugins/imageformats/libqwebp.a
-            wasm/lib/libwasm_process.a host/share/ECM/cmake/ECMConfig.cmake
-            host/lib/cmake/KF6Package/KF6PackageToolsTargets.cmake host/lib/cmake/qrcAlias
+            wasm/lib/libQt6Core.a wasm/lib/libQt6Widgets.a wasm/lib/libQt6PrintSupport.a wasm/lib/libQt6Svg.a
+            wasm/lib/libQt6ShaderTools.a wasm/lib/libQt6Quick.a wasm/lib/libQt6QuickWidgets.a
+            wasm/lib/libQt6QuickControls2.a wasm/lib/libQt6Multimedia.a wasm/lib/libQt6NetworkAuth.a
+            wasm/plugins/imageformats/libqwebp.a wasm/lib/libwebp.a
         run: &verify-files |
           for file in $FILES; do
             test -s "$file" || { echo "::error::$file is missing."; exit 1; }
           done
+
+      - name: Save Qt
+        if: steps.qt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.QT_PATHS }}
+          key: ${{ needs.plan.outputs.qt-key }}
+
+      - name: Build the host tools
+        env:
+          STEPS: 05-host-tools 12-process
+        run: *run-steps
+
+      - name: Verify the toolchain
+        env:
+          FILES: >-
+            wasm/lib/libwasm_process.a wasm/lib/libEGL.a host/share/ECM/cmake/ECMConfig.cmake
+            host/lib/cmake/KF6Package/KF6PackageToolsTargets.cmake host/lib/cmake/qrcAlias
+        run: *verify-files
 
       - name: Save the toolchain
         uses: actions/cache/save@v6
@@ -266,26 +320,54 @@ jobs:
       - *fetch-sources
       - *save-sources
 
+      - name: Restore the media libraries
+        id: media
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.LIBRARIES_PATHS }}
+          key: ${{ needs.plan.outputs.media-key }}
+
       - name: Restore the toolchain
+        if: steps.media.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.TOOLCHAIN_PATHS }}
           key: ${{ needs.plan.outputs.toolchain-key }}
           fail-on-cache-miss: true
 
-      - name: Build the libraries
+      - name: Build the media libraries
+        if: steps.media.outputs.cache-hit != 'true'
         env:
-          STEPS: 20-media 30-frei0r 32-mlt 34-programs 40-frameworks 45-kddockwidgets
+          STEPS: 20-media 30-frei0r 32-mlt 34-programs
+        run: *run-steps
+
+      - name: Verify the media libraries
+        if: steps.media.outputs.cache-hit != 'true'
+        env:
+          FILES: >-
+            wasm/lib/libavcodec.a wasm/lib/libavfilter.a wasm/lib/libx264.a wasm/lib/libass.a wasm/lib/libvidstab.a
+            wasm/lib/librubberband.a wasm/lib/libfrei0r_static.a wasm/lib/libmlt-7.a wasm/lib/libmltavformat.a
+            wasm/lib/libmltqt6.a wasm/lib/libwasm_programs.a build/frei0r/plugins.txt
+        run: *verify-files
+
+      - name: Save the media libraries
+        if: steps.media.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.LIBRARIES_PATHS }}
+          key: ${{ needs.plan.outputs.media-key }}
+
+      - name: Build KDE Frameworks
+        env:
+          STEPS: 40-frameworks 45-kddockwidgets
         run: *run-steps
 
       - name: Verify the libraries
         env:
           FILES: >-
-            wasm/lib/libavcodec.a wasm/lib/libavfilter.a wasm/lib/libx264.a wasm/lib/libass.a wasm/lib/libvidstab.a
-            wasm/lib/librubberband.a wasm/lib/libfrei0r_static.a wasm/lib/libmlt-7.a wasm/lib/libmltavformat.a
-            wasm/lib/libmltqt6.a wasm/lib/libwasm_programs.a wasm/lib/libkio_file.a wasm/lib/libKF6KIOWidgets.a
-            wasm/lib/libKF6NewStuffWidgets.a wasm/lib/libKF6PurposeWidgets.a wasm/lib/libkddockwidgets-qt6.a
-            wasm/lib/kdestyle/libbreeze6.a wasm/lib/kdestyle/libsonnetquickplugin.a build/frei0r/plugins.txt
+            wasm/lib/libkio_file.a wasm/lib/libKF6KIOWidgets.a wasm/lib/libKF6NewStuffWidgets.a
+            wasm/lib/libKF6PurposeWidgets.a wasm/lib/libkddockwidgets-qt6.a wasm/lib/kdestyle/libbreeze6.a
+            wasm/lib/kdestyle/libsonnetquickplugin.a wasm/lib/kdestyle/liborg.kde.desktop.a build/frei0r/plugins.txt
         run: *verify-files
 
       - name: Save the libraries
