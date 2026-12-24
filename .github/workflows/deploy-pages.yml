@@ -183,6 +183,12 @@ jobs:
         name: Download the sources
         if: steps.sources.outputs.cache-hit != 'true'
         run: |
+          # KDE's server rejects requests from GitHub-hosted runners. Use the mirrors on GitHub instead.
+          # The scripts pin every source to a commit, so the mirrors provide the same content.
+          for group in frameworks graphics multimedia plasma; do
+            git config --global --add url.https://github.com/KDE/.insteadOf "https://invent.kde.org/$group/"
+          done
+          git config --global url.https://github.com/fontconfig/.insteadOf https://gitlab.freedesktop.org/fontconfig/
           for attempt in 1 2 3; do
             if bash scripts/00-fetch.sh; then exit 0; fi
             echo "::warning::Download attempt $attempt failed."
