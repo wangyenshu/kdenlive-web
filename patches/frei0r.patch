@@ -1,0 +1,26 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1afc9a8..bd560cf 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -136,6 +136,21 @@ endif()
+ # For code documentation run: doxygen doc/Doxyfile
+ # add_subdirectory (doc)
+ 
++if(EMSCRIPTEN)
++  # Every plugin exports the same f0r_* names, so give each one its own prefix and link statically
++  function(add_library name type)
++    if(type STREQUAL "MODULE")
++      _add_library(${name} STATIC ${ARGN})
++      string(MAKE_C_IDENTIFIER "${name}" cname)
++      foreach(f init deinit get_plugin_info get_param_info construct destruct set_param_value get_param_value update update2)
++        target_compile_definitions(${name} PRIVATE f0r_${f}=fr_${cname}_f0r_${f})
++      endforeach()
++      set_property(GLOBAL APPEND PROPERTY FREI0R_STATIC_PLUGINS ${name})
++    else()
++      _add_library(${name} ${type} ${ARGN})
++    endif()
++  endfunction()
++endif()
+ add_subdirectory (src)
+ set(FREI0R_BUNDLE_OPENCV_TARGETS facebl0r facedetect)
+ set(FREI0R_BUNDLE_CAIRO_TARGETS cairoimagegrid cairogradient mirr0r shake0scillate cairoaffineblend cairoblend)

@@ -1,0 +1,41 @@
+diff --git a/kde-modules/KDECompilerSettings.cmake b/kde-modules/KDECompilerSettings.cmake
+index 86b168f..d1c2685 100644
+--- a/kde-modules/KDECompilerSettings.cmake
++++ b/kde-modules/KDECompilerSettings.cmake
+@@ -445,9 +445,12 @@ endif()
+ if (UNIX AND NOT APPLE AND NOT CYGWIN)
+     # Enable adding DT_RUNPATH, which means that LD_LIBRARY_PATH takes precedence
+     # over the built-in rPath
+-    set(CMAKE_SHARED_LINKER_FLAGS "-Wl,--enable-new-dtags ${CMAKE_SHARED_LINKER_FLAGS}")
+-    set(CMAKE_MODULE_LINKER_FLAGS "-Wl,--enable-new-dtags ${CMAKE_MODULE_LINKER_FLAGS}")
+-    set(CMAKE_EXE_LINKER_FLAGS    "-Wl,--enable-new-dtags ${CMAKE_EXE_LINKER_FLAGS}")
++    if(NOT EMSCRIPTEN)
++        set(KDE_NEW_DTAGS "-Wl,--enable-new-dtags")
++    endif()
++    set(CMAKE_SHARED_LINKER_FLAGS "${KDE_NEW_DTAGS} ${CMAKE_SHARED_LINKER_FLAGS}")
++    set(CMAKE_MODULE_LINKER_FLAGS "${KDE_NEW_DTAGS} ${CMAKE_MODULE_LINKER_FLAGS}")
++    set(CMAKE_EXE_LINKER_FLAGS    "${KDE_NEW_DTAGS} ${CMAKE_EXE_LINKER_FLAGS}")
+ endif()
+ 
+ if (CMAKE_SYSTEM_NAME STREQUAL GNU)
+@@ -482,11 +485,17 @@ endif()
+ 
+ # Turn off exceptions by default
+ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-exceptions")
++    if(NOT EMSCRIPTEN)
++        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-exceptions")
++    endif()
+ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-exceptions")
++    if(NOT EMSCRIPTEN)
++        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-exceptions")
++    endif()
+ elseif (CMAKE_CXX_COMPILER_ID STREQUAL "Intel" AND NOT WIN32)
+-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-exceptions")
++    if(NOT EMSCRIPTEN)
++        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-exceptions")
++    endif()
+ #elseif (MSVC OR (WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Intel"))
+     # Exceptions appear to be disabled by default for MSVC
+     # http://msdn.microsoft.com/en-us/library/1deeycx5.aspx

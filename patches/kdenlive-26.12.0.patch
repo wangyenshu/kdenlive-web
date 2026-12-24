@@ -1,0 +1,1063 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5835d56..14bd72c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -29,7 +29,7 @@ add_feature_info(QCH ${BUILD_QCH} "Source code documentation in QCH format (for
+ # shall we use DBus?
+ # enabled per default on Linux & BSD systems
+ set(USE_DBUS_DEFAULT OFF)
+-if(UNIX AND NOT APPLE AND NOT ANDROID AND NOT HAIKU)
++if(UNIX AND NOT APPLE AND NOT ANDROID AND NOT HAIKU AND NOT EMSCRIPTEN)
+     set(USE_DBUS_DEFAULT ON)
+ endif()
+ option(USE_DBUS "Build components using DBus" ${USE_DBUS_DEFAULT})
+@@ -226,8 +226,11 @@ set(CMAKE_POSITION_INDEPENDENT_CODE TRUE)
+ 
+ # Sources
+ add_subdirectory(src)
+-add_subdirectory(renderer)
+-add_subdirectory(thumbnailer)
++if(NOT EMSCRIPTEN)
++  # the browser build runs the renderer on a thread inside the application, see src/wasm
++  add_subdirectory(renderer)
++  add_subdirectory(thumbnailer)
++endif()
+ add_subdirectory(data)
+ 
+ # Install
+diff --git a/renderer/kdenlive_render.cpp b/renderer/kdenlive_render.cpp
+index 5885783..57f2132 100644
+--- a/renderer/kdenlive_render.cpp
++++ b/renderer/kdenlive_render.cpp
+@@ -17,6 +17,9 @@
+ #include <QDomDocument>
+ #include <QImageReader>
+ #include <QTemporaryFile>
++#ifdef Q_OS_WASM
++#include <QThread>
++#endif
+ #include <QUrl>
+ #include <QtGlobal>
+ 
+@@ -45,6 +48,14 @@ QString getCIMltRepositoryPath()
+     return {};
+ }
+ 
++#ifdef Q_OS_WASM
++// Runs on its own thread inside the application, see src/wasm
++#define fprintf wasm_proc_fprintf
++extern "C" int wasm_proc_fprintf(FILE *f, const char *fmt, ...);
++int kdenlive_render_main(WasmProgramContext &context, const QStringList &arguments)
++{
++    QObject app;
++#else
+ int main(int argc, char **argv)
+ {
+     // kdenlive_render needs to be a full QApplication since some MLT modules
+@@ -54,6 +65,8 @@ int main(int argc, char **argv)
+     QApplication app(argc, argv);
+     QCoreApplication::setApplicationName("kdenlive_render");
+     QCoreApplication::setApplicationVersion(KDENLIVE_VERSION);
++    const QStringList arguments = QCoreApplication::arguments();
++#endif
+     QImageReader::setAllocationLimit(1024);
+ 
+     QCommandLineParser parser;
+@@ -62,7 +75,7 @@ int main(int argc, char **argv)
+     parser.addVersionOption();
+ 
+     parser.addPositionalArgument("mode", "Render mode. Either \"delivery\" or \"preview-chunks\".");
+-    parser.parse(QCoreApplication::arguments());
++    parser.parse(arguments);
+     QStringList args = parser.positionalArguments();
+     const QString mode = args.isEmpty() ? QString() : args.first();
+ 
+@@ -78,11 +91,23 @@ int main(int argc, char **argv)
+         parser.addPositionalArgument("file_extension", "Rendered file extension.");
+         parser.addPositionalArgument("args", "Space separated libavformat arguments.", "[arg1 arg2 ...]");
+ 
+-        parser.process(app);
++#ifdef Q_OS_WASM
++        // process() calls exit() on errors, which would terminate the application
++        if (!parser.parse(arguments)) {
++            qCCritical(KDENLIVE_RENDERER_LOG) << parser.errorText();
++            return 1;
++        }
++#else
++        parser.process(arguments);
++#endif
+         args = parser.positionalArguments();
+         if (args.count() < 7) {
+             qCCritical(KDENLIVE_RENDERER_LOG) << "Error: not enough arguments specified\n";
++#ifdef Q_OS_WASM
++            return 1;
++#else
+             parser.showHelp(1);
++#endif
+             // the command above will quit the app with return 1;
+         }
+ 
+@@ -124,7 +149,9 @@ int main(int argc, char **argv)
+             return 1;
+         }
+         const char *localename = prod.get_lcnumeric();
++#ifndef Q_OS_WASM
+         QLocale::setDefault(QLocale(localename));
++#endif
+ 
+         int currentFrame = 0;
+         int rangeStart = 0;
+@@ -177,9 +204,22 @@ int main(int argc, char **argv)
+             cons->set("terminate_on_pause", 1);
+             cons->connect(*playlst);
+             playlst.reset();
++#ifdef Q_OS_WASM
++            // Equivalent of run() that also stops when the process is killed
++            cons->start();
++            while (!cons->is_stopped() && !context.stopRequested()) {
++                QThread::msleep(20);
++            }
++#else
+             cons->run();
++#endif
+             cons->stop();
+             cons->purge();
++#ifdef Q_OS_WASM
++            if (context.stopRequested()) {
++                return 1;
++            }
++#endif
+             fprintf(stderr, "DONE:%d \n", frame.toInt());
+         }
+         // Mlt::Factory::close();
+@@ -208,14 +248,26 @@ int main(int argc, char **argv)
+         QCommandLineOption debugOption("debug", "Enable debug mode, doesn't delete log file on render success.");
+         parser.addOption(debugOption);
+ 
+-        parser.process(app);
++#ifdef Q_OS_WASM
++        // process() calls exit() on errors, which would terminate the application
++        if (!parser.parse(arguments)) {
++            qCCritical(KDENLIVE_RENDERER_LOG) << parser.errorText();
++            return 1;
++        }
++#else
++        parser.process(arguments);
++#endif
+         args = parser.positionalArguments();
+ 
+         if (args.count() != 3) {
+             qCritical() << "Error: wrong number of arguments specified\n";
+             int pid = parser.value(pidOption).toInt();
+             RenderJob r(QStringLiteral("Error: wrong number of arguments specified\n"), pid, &app);
++#ifdef Q_OS_WASM
++            return 1;
++#else
+             parser.showHelp(1);
++#endif
+             // the command above will quit the app with return 1;
+         }
+ 
+@@ -292,6 +344,13 @@ int main(int argc, char **argv)
+         QString subtitleFile = parser.value(subtitleOption);
+         bool debugMode = parser.isSet(debugOption);
+ 
++#ifdef Q_OS_WASM
++        RenderJob job(render, playlist, target, pid, in, out, subtitleFile, debugMode);
++        context.onStop([&job] { QMetaObject::invokeMethod(&job, "slotAbort", Qt::QueuedConnection); });
++        job.start(); // returns when the job has finished
++        context.onStop({});
++        return 0;
++#else
+         auto *rJob = new RenderJob(render, playlist, target, pid, in, out, subtitleFile, debugMode, &app);
+         QObject::connect(rJob, &RenderJob::renderingFinished, rJob, [&]() {
+             rJob->deleteLater();
+@@ -300,9 +359,14 @@ int main(int argc, char **argv)
+         // app.setQuitOnLastWindowClosed(false);
+         QMetaObject::invokeMethod(rJob, "start", Qt::QueuedConnection);
+         return app.exec();
++#endif
+     }
+ 
+     qCritical() << "Error: unknown mode" << mode << "\n";
++#ifdef Q_OS_WASM
++    return 1;
++#else
+     parser.showHelp(1);
++#endif
+     // the command above will quit the app with return 1;
+ }
+diff --git a/renderer/renderjob.cpp b/renderer/renderjob.cpp
+index 92e97fa..cb5dd6a 100644
+--- a/renderer/renderjob.cpp
++++ b/renderer/renderjob.cpp
+@@ -85,7 +85,11 @@ RenderJob::RenderJob(const QString &errorMessage, int pid, QObject *parent)
+         m_looper.quit();
+     } else {
+     }
++#ifndef Q_OS_WASM
+     qApp->quit();
++#else
++    m_looper.quit();
++#endif
+ }
+ 
+ RenderJob::~RenderJob()
+@@ -136,7 +140,11 @@ void RenderJob::slotAbort()
+                 << "\n";
+     m_logstream.flush();
+     m_logfile.close();
++#ifndef Q_OS_WASM
+     qApp->quit();
++#else
++    m_looper.quit();
++#endif
+ }
+ 
+ void RenderJob::receivedStderr()
+diff --git a/renderer/renderjob.h b/renderer/renderjob.h
+index 458b044..9e3266a 100644
+--- a/renderer/renderjob.h
++++ b/renderer/renderjob.h
+@@ -10,6 +10,9 @@
+ #include <QEventLoop>
+ #include <QFile>
+ #include <QLocalSocket>
++#ifdef Q_OS_WASM
++#include <wasm_localsocket.h>
++#endif
+ #include <QObject>
+ #include <QProcess>
+ #include <QTimer>
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 23f688d..5b220d5 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -104,6 +104,13 @@ endif()
+ file(GLOB kdenlive_UIS "ui/*.ui")
+ ki18n_wrap_ui(kdenlive_UIS ${kdenlive_UIS})
+ 
++if(EMSCRIPTEN)
++    list(APPEND kdenlive_SRCS
++        wasm/wasmsupport.cpp wasm/wasmsupport.h
++        ../renderer/renderjob.cpp ../renderer/renderjob.h ../renderer/kdenlive_render.cpp)
++    ecm_qt_declare_logging_category(kdenlive_SRCS HEADER kdenlive_renderer_debug.h IDENTIFIER KDENLIVE_RENDERER_LOG CATEGORY_NAME org.kde.multimedia.kdenlive.renderer)
++endif()
++
+ add_library(kdenliveLib STATIC ${kdenlive_SRCS} ${kdenlive_UIS} definitions.h lib/localeHandling.cpp lib/localeHandling.h)
+ 
+ # Precompile some stdlib/Qt headers for faster build time
+@@ -242,6 +249,20 @@ set_target_properties(kdenlive PROPERTIES
+ endif()
+ 
+ target_link_libraries(kdenlive PUBLIC kdenliveLib kdenliveLibplugin)
++if(EMSCRIPTEN)
++    target_sources(kdenlive PRIVATE wasm/staticplugins.cpp)
++    find_package(Qt6 REQUIRED COMPONENTS Qml)
++    set(QML_IMPORT_PATH ${CMAKE_INSTALL_PREFIX}/lib/qml)
++    target_link_libraries(kdenlive PRIVATE Qt6::Qml)
++    qt_import_qml_plugins(kdenlive)
++    # Static modules, codecs and in-process programs. The archives have circular dependencies.
++    target_link_libraries(kdenlive PRIVATE -Wl,--start-group ${KDENLIVE_WASM_LIBRARIES} -Wl,--end-group)
++    set_target_properties(kdenlive PROPERTIES
++        QT_WASM_PTHREAD_POOL_SIZE "32"
++        QT_WASM_INITIAL_MEMORY 512MB
++        QT_WASM_MAXIMUM_MEMORY 4GB)
++    target_link_options(kdenlive PRIVATE ${KDENLIVE_WASM_LINK_OPTIONS})
++endif()
+ install(TARGETS kdenlive DESTINATION ${KDE_INSTALL_BINDIR})
+ 
+ ## Kdenlive Lib
+diff --git a/src/bin/bin.cpp b/src/bin/bin.cpp
+index d577ce7..0fa2836 100644
+--- a/src/bin/bin.cpp
++++ b/src/bin/bin.cpp
+@@ -7,6 +7,9 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+ */
+ 
+ #include "bin.h"
++#ifdef Q_OS_WASM
++#include "wasm/wasmsupport.h"
++#endif
+ #include "bin/sequenceclip.h"
+ #include "bincommands.h"
+ #include "clipcreator.hpp"
+@@ -2409,6 +2412,22 @@ void Bin::slotAddClip()
+ {
+     // Check if we are in a folder
+     const QString parentFolder = getCurrentFolder();
++#ifdef Q_OS_WASM
++    WasmSupport::pickFiles(QStringLiteral("video/*,audio/*,image/*,.mkv,.mts,.m2ts,.mlt,.kdenlivetitle,.kdenlive,.ass,.srt"), true, [this](const QStringList &paths) {
++        QList<QUrl> urls;
++        for (const QString &p : paths) {
++            urls << QUrl::fromLocalFile(p);
++        }
++        if (!urls.isEmpty()) {
++            droppedUrls(urls);
++            pCore->window()->raiseBin();
++        }
++        // The callback applies to this request only, so reset it after cancellation as well
++        m_readyCallBack = [](const QString &) {};
++        m_suggestedDuration = -1;
++    });
++    return;
++#endif
+     ClipCreationDialog::createClipsCommand(m_doc, parentFolder, m_itemModel, m_readyCallBack, m_suggestedDuration);
+     m_readyCallBack = [](const QString &) {};
+     m_suggestedDuration = -1;
+diff --git a/src/capture/mltdevicecapture.cpp b/src/capture/mltdevicecapture.cpp
+index 67d3dd3..a3417da 100644
+--- a/src/capture/mltdevicecapture.cpp
++++ b/src/capture/mltdevicecapture.cpp
+@@ -17,8 +17,9 @@
+ #include <cstdarg>
+ #include <cstdlib>
+ 
+-static void consumer_gl_frame_show(mlt_consumer /*unused*/, MltDeviceCapture *self, mlt_frame frame_ptr)
++static void consumer_gl_frame_show(mlt_consumer /*unused*/, MltDeviceCapture *self, mlt_event_data event_data)
+ {
++    mlt_frame frame_ptr = mlt_event_data_to_frame(event_data);
+     // detect if the producer has finished playing. Is there a better way to do it?
+     Mlt::Frame frame(frame_ptr);
+     self->showFrame(frame);
+diff --git a/src/dialogs/wizard.cpp b/src/dialogs/wizard.cpp
+index eab1202..07856f7 100644
+--- a/src/dialogs/wizard.cpp
++++ b/src/dialogs/wizard.cpp
+@@ -425,7 +425,9 @@ void Wizard::checkMltComponents()
+         // Animation module
+         if (!producersItemList.contains(QStringLiteral("glaxnimate"))) {
+             qDebug() << "Missing Glaxnimate MLT module";
++#ifndef Q_OS_WASM // cannot be installed by the user in the browser build
+             m_warnings.append(i18n("<li>Missing MLT module: <b>glaxnimate</b><br/>required to load Lottie animations</li>"));
++#endif
+             m_brokenModule = true;
+         }
+     }
+@@ -500,7 +502,9 @@ void Wizard::slotCheckPrograms(QString &infos, QString &warnings, QString &error
+             // Check for libav version
+             playpath = QStandardPaths::findExecutable(QStringLiteral("avplay"));
+             if (playpath.isEmpty()) {
++#ifndef Q_OS_WASM // cannot be installed by the user in the browser build
+                 infos.append(i18n("<li>Missing app: <b>ffplay</b><br/>recommended for some preview jobs</li>"));
++#endif
+             }
+         }
+     }
+@@ -514,7 +518,9 @@ void Wizard::slotCheckPrograms(QString &infos, QString &warnings, QString &error
+             // Check for libav version
+             probepath = QStandardPaths::findExecutable(QStringLiteral("avprobe"));
+             if (probepath.isEmpty()) {
++#ifndef Q_OS_WASM // cannot be installed by the user in the browser build
+                 infos.append(i18n("<li>Missing app: <b>ffprobe</b><br/>recommended for extra clip analysis</li>"));
++#endif
+             }
+         }
+     }
+diff --git a/src/glaxnimatelauncher.cpp b/src/glaxnimatelauncher.cpp
+index f495553..9b9d5af 100644
+--- a/src/glaxnimatelauncher.cpp
++++ b/src/glaxnimatelauncher.cpp
+@@ -20,6 +20,9 @@
+ #include <KUrlRequesterDialog>
+ #include <QLocalServer>
+ #include <QLocalSocket>
++#ifdef Q_OS_WASM
++#include <wasm_localsocket.h>
++#endif
+ #include <QSharedMemory>
+ 
+ bool GlaxnimateLauncher::checkInstalled()
+diff --git a/src/glaxnimatelauncher.h b/src/glaxnimatelauncher.h
+index 1fdb6aa..baeb42c 100644
+--- a/src/glaxnimatelauncher.h
++++ b/src/glaxnimatelauncher.h
+@@ -9,6 +9,19 @@
+ 
+ #include <QLocalServer>
+ #include <QLocalSocket>
++#ifdef Q_OS_WASM
++#include <wasm_localsocket.h>
++#include <QSharedMemory>
++// System semaphores are unavailable, and there is only one process
++class WasmSharedMemory : public QSharedMemory
++{
++public:
++    using QSharedMemory::QSharedMemory;
++    bool lock() { return true; }
++    bool unlock() { return true; }
++};
++#define QSharedMemory WasmSharedMemory
++#endif
+ #include <QObject>
+ #include <QPoint>
+ #include <QSharedMemory>
+diff --git a/src/kdenliveui.rc b/src/kdenliveui.rc
+index 11379a6..6a9cd27 100644
+--- a/src/kdenliveui.rc
++++ b/src/kdenliveui.rc
+@@ -1,6 +1,6 @@
+ <?xml version="1.0"?>
+ <!DOCTYPE kpartgui SYSTEM "kpartgui.dtd">
+-<kpartgui name="kdenlive" version="253" translationDomain="kdenlive">
++<kpartgui name="kdenlive" version="254" translationDomain="kdenlive">
+   <MenuBar>
+     <Menu name="file">
+       <Action name="file_new"/>
+@@ -12,6 +12,8 @@
+       <Action name="file_save_as"/>
+       <Action name="file_save_copy"/>
+       <Action name="archive_project"/>
++      <Action name="wasm_open_from_computer"/>
++      <Action name="wasm_save_to_computer"/>
+       <Separator/>
+       <Action name="project_render"/>
+       <Action name="import_project"/>
+diff --git a/src/main.cpp b/src/main.cpp
+index 30fa1b7..a2261d2 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -5,6 +5,9 @@
+ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+ */
+ 
++#ifdef __EMSCRIPTEN__
++#include "wasm/wasmsupport.h"
++#endif
+ #include "core.h"
+ #ifdef CRASH_AUTO_TEST
+ #include "logger.hpp"
+@@ -201,9 +204,16 @@ protected:
+     }
+ };
+ 
++#ifdef Q_OS_WASM
++void initStaticResources(); // wasm/staticplugins.cpp
++#endif
+ int main(int argc, char *argv[])
+ {
+     int result = EXIT_SUCCESS;
++#ifdef Q_OS_WASM
++    initStaticResources();
++    WasmSupport::setup();
++#endif
+ #ifdef USE_DRMINGW
+     ExcHndlInit();
+ #endif
+@@ -239,7 +249,9 @@ int main(int argc, char *argv[])
+     QQuickWindow::setGraphicsApi(QSGRendererInterface::Metal);
+ #else
+     QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
++#ifndef Q_OS_WASM
+     QCoreApplication::setAttribute(Qt::AA_UseDesktopOpenGL, true);
++#endif
+ #endif
+ 
+     // Block MLT Qt5 module to prevent crashes
+@@ -252,6 +264,9 @@ int main(int argc, char *argv[])
+     KIconTheme::initTheme();
+ 
+     Application app(argc, argv);
++#ifdef Q_OS_WASM
++    WasmSupport::loadFonts();
++#endif
+ 
+     // Default to org.kde.desktop style unless the user forces another style
+     if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE")) {
+@@ -600,6 +615,9 @@ int main(int argc, char *argv[])
+         // App is crashing, delete config files and restart
+         result = EXIT_CLEAN_RESTART;
+     } else {
++#ifdef Q_OS_WASM
++        QObject::connect(pCore.get(), &Core::GUISetupDone, qApp, &WasmSupport::windowReady, Qt::QueuedConnection);
++#endif
+         pCore->initGUI(parser.value(mltPathOption), app.url, clipsToLoad);
+         result = app.exec();
+     }
+@@ -616,6 +634,10 @@ int main(int argc, char *argv[])
+                 progArgs << QString(argv[i]);
+             }
+         }
++#ifdef Q_OS_WASM
++        WasmSupport::restart();
++        return EXIT_SUCCESS;
++#endif
+         auto *restart = new QProcess;
+         restart->start(app.applicationFilePath(), progArgs);
+         restart->waitForReadyRead();
+diff --git a/src/mainwindow.cpp b/src/mainwindow.cpp
+index 47be63b..407bfb3 100644
+--- a/src/mainwindow.cpp
++++ b/src/mainwindow.cpp
+@@ -4,6 +4,9 @@
+ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+ */
+ 
++#ifdef __EMSCRIPTEN__
++#include "wasm/wasmsupport.h"
++#endif
+ #include "mainwindow.h"
+ #include "assets/assetpanel.hpp"
+ #include "audiomixer/mixermanager.hpp"
+@@ -1025,7 +1028,13 @@ void MainWindow::initializeOptions()
+ 
+         // this is our first run, show Wizard
+         QPointer<Wizard> w = new Wizard(true);
+-        if (w->exec() == QDialog::Accepted && w->isOk()) {
++#ifdef Q_OS_WASM
++        // All components are bundled, so show the wizard only if a check fails
++        const bool accepted = w->isOk() || w->exec() == QDialog::Accepted;
++#else
++        const bool accepted = w->exec() == QDialog::Accepted;
++#endif
++        if (accepted && w->isOk()) {
+             w->adjustSettings();
+             delete w;
+         } else {
+@@ -1358,6 +1367,12 @@ void MainWindow::setRenderingFinished(const QString &url, int status, const QStr
+     if (m_renderWidget) {
+         m_renderWidget->setRenderStatus(url, status, error);
+     }
++#ifdef Q_OS_WASM
++    if (status == -1) {
++        // Users cannot access the virtual file system, so download the result
++        WasmSupport::download(url);
++    }
++#endif
+ }
+ 
+ void MainWindow::addProjectClip(const QString &url, const QString &folder)
+diff --git a/src/mainwindow_actions.cpp b/src/mainwindow_actions.cpp
+index 6f90642..b69e929 100644
+--- a/src/mainwindow_actions.cpp
++++ b/src/mainwindow_actions.cpp
+@@ -4,6 +4,10 @@
+     SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+ */
+ 
++#ifdef __EMSCRIPTEN__
++#include "doc/kdenlivedoc.h"
++#include "wasm/wasmsupport.h"
++#endif
+ #include "assets/assetpanel.hpp"
+ #include "core.h"
+ #include "kdenlivesettings.h"
+@@ -676,6 +680,24 @@ void MainWindow::setupActions()
+ 
+     addAction(QStringLiteral("archive_project"), i18n("Archive Project…"), this, SLOT(slotArchiveProject()),
+               QIcon::fromTheme(QStringLiteral("document-save-all")));
++#ifdef Q_OS_WASM
++    auto *openLocal = new QAction(QIcon::fromTheme(QStringLiteral("document-import")), i18n("Open Project From Computer…"), this);
++    connect(openLocal, &QAction::triggered, this, [] {
++        WasmSupport::pickFiles(QStringLiteral(".kdenlive,.mlt"), false, [](const QStringList &paths) {
++            if (!paths.isEmpty()) {
++                pCore->projectManager()->openFile(QUrl::fromLocalFile(paths.first()));
++            }
++        });
++    });
++    addAction(QStringLiteral("wasm_open_from_computer"), openLocal);
++    auto *saveLocal = new QAction(QIcon::fromTheme(QStringLiteral("document-export")), i18n("Save Project To Computer"), this);
++    connect(saveLocal, &QAction::triggered, this, [] {
++        if (pCore->projectManager()->saveFile()) {
++            WasmSupport::download(pCore->currentDoc()->url().toLocalFile());
++        }
++    });
++    addAction(QStringLiteral("wasm_save_to_computer"), saveLocal);
++#endif
+     addAction(QStringLiteral("switch_monitor"), i18n("Switch Monitor"), this, SLOT(slotSwitchMonitors()), QIcon(), Qt::Key_T);
+     addAction(QStringLiteral("focus_timecode"), i18n("Focus Timecode"), this, SLOT(slotFocusTimecode()), QIcon(), Qt::Key_Equal);
+     addAction(QStringLiteral("expand_timeline_clip"), i18n("Expand Clip"), QIcon::fromTheme(QStringLiteral("document-open")));
+diff --git a/src/monitor/openglvideowidget.cpp b/src/monitor/openglvideowidget.cpp
+index 2696780..1ea04e8 100644
+--- a/src/monitor/openglvideowidget.cpp
++++ b/src/monitor/openglvideowidget.cpp
+@@ -54,6 +54,17 @@ void OpenGLVideoWidget::initialize()
+ {
+     qDebug() << "begin";
+     auto context = static_cast<QOpenGLContext *>(quickWindow()->rendererInterface()->getResource(quickWindow(), QSGRendererInterface::OpenGLContextResource));
++#ifdef Q_OS_WASM
++    // The WebGL context is lost temporarily when the main window is recreated.
++    // This function is called again once the scene graph has a new context.
++    if (!context || !context->isValid() || QOpenGLContext::currentContext() != context) {
++        qDebug() << "No usable WebGL context yet";
++        return;
++    }
++    // Object names of the previous context are no longer valid
++    m_displayTexture[0] = m_displayTexture[1] = m_displayTexture[2] = 0;
++    m_vertexBuffer = QOpenGLBuffer();
++#endif
+     m_quickContext = context;
+ 
+     if (!m_offscreenSurface.isValid()) {
+@@ -191,7 +202,7 @@ void OpenGLVideoWidget::renderVideo()
+         qDebug() << "No quickContext";
+         return;
+     }
+-    if (!context->isValid()) {
++    if (!context || !context->isValid()) {
+         qDebug() << "No QSGRendererInterface::OpenGLContextResource";
+         return;
+     }
+@@ -264,9 +275,22 @@ void OpenGLVideoWidget::renderVideo()
+     vertices << QVector2D(-width / 2.0f, height / 2.0f);
+     vertices << QVector2D(width / 2.0f, -height / 2.0f);
+     vertices << QVector2D(width / 2.0f, height / 2.0f);
++#ifdef Q_OS_WASM
++    // WebGL does not support client-side arrays. The buffer holds the positions, followed by the texture coordinates.
++    if (!m_vertexBuffer.isCreated()) {
++        m_vertexBuffer.create();
++    }
++    m_vertexBuffer.bind();
++    m_vertexBuffer.allocate(8 * sizeof(QVector2D));
++    m_vertexBuffer.write(0, vertices.constData(), 4 * sizeof(QVector2D));
++#endif
+     m_shader->enableAttributeArray(m_vertexLocation);
+     check_error(f);
++#ifdef Q_OS_WASM
++    m_shader->setAttributeBuffer(m_vertexLocation, GL_FLOAT, 0, 2);
++#else
+     m_shader->setAttributeArray(m_vertexLocation, vertices.constData());
++#endif
+     check_error(f);
+ 
+     // Provide texture coordinates.
+@@ -277,7 +301,12 @@ void OpenGLVideoWidget::renderVideo()
+     texCoord << QVector2D(1.0f, 0.0f);
+     m_shader->enableAttributeArray(m_texCoordLocation);
+     check_error(f);
++#ifdef Q_OS_WASM
++    m_vertexBuffer.write(4 * sizeof(QVector2D), texCoord.constData(), 4 * sizeof(QVector2D));
++    m_shader->setAttributeBuffer(m_texCoordLocation, GL_FLOAT, 4 * sizeof(QVector2D), 2);
++#else
+     m_shader->setAttributeArray(m_texCoordLocation, texCoord.constData());
++#endif
+     check_error(f);
+ 
+     // Render
+@@ -314,6 +343,9 @@ void OpenGLVideoWidget::renderVideo()
+     // Cleanup
+     m_shader->disableAttributeArray(m_vertexLocation);
+     m_shader->disableAttributeArray(m_texCoordLocation);
++#ifdef Q_OS_WASM
++    m_vertexBuffer.release();
++#endif
+     m_shader->release();
+     for (int i = 0; i < 3; ++i) {
+         if (m_displayTexture[i]) {
+diff --git a/src/monitor/openglvideowidget.h b/src/monitor/openglvideowidget.h
+index 7d74188..ee642ca 100644
+--- a/src/monitor/openglvideowidget.h
++++ b/src/monitor/openglvideowidget.h
+@@ -11,6 +11,7 @@
+ #include <QOpenGLContext>
+ #include <QOpenGLFramebufferObject>
+ #include <QOpenGLFunctions>
++#include <QOpenGLBuffer>
+ #include <QOpenGLShaderProgram>
+ 
+ class OpenGLVideoWidget : public VideoWidget, protected QOpenGLFunctions
+@@ -28,6 +29,9 @@ public Q_SLOTS:
+     void onFrameDisplayed(const SharedFrame &frame) override;
+ 
+ private:
++#ifdef Q_OS_WASM
++    QOpenGLBuffer m_vertexBuffer;
++#endif
+     void createShader();
+ 
+     QOffscreenSurface m_offscreenSurface;
+diff --git a/src/onlineresources/providermodel.cpp b/src/onlineresources/providermodel.cpp
+index 05de6a9..3b58572 100644
+--- a/src/onlineresources/providermodel.cpp
++++ b/src/onlineresources/providermodel.cpp
+@@ -434,10 +434,12 @@ void ProviderModel::slotStartSearch(const QString &searchText, const int page)
+             reply->deleteLater();
+         });
+ 
++#if QT_CONFIG(ssl)
+         connect(reply, &QNetworkReply::sslErrors, this, [this, reply]() {
+             Q_EMIT searchError(QStringLiteral("HTTP ") + reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toString());
+             qCDebug(KDENLIVE_LOG) << reply->errorString();
+         });
++#endif
+ 
+     } else {
+         qCDebug(KDENLIVE_LOG) << "Only GET is implemented yet";
+@@ -581,10 +583,12 @@ void ProviderModel::slotFetchFiles(const QString &id)
+             }
+         });
+ 
++#if QT_CONFIG(ssl)
+         connect(reply, &QNetworkReply::sslErrors, this, [this, reply]() {
+             Q_EMIT fetchedFiles(QStringList(), QStringList());
+             qCDebug(KDENLIVE_LOG) << reply->errorString();
+         });
++#endif
+ 
+     } else {
+         qCDebug(KDENLIVE_LOG) << "Only GET is implemented yet";
+diff --git a/src/project/projectmanager.cpp b/src/project/projectmanager.cpp
+index ae4cfa9..49843fb 100644
+--- a/src/project/projectmanager.cpp
++++ b/src/project/projectmanager.cpp
+@@ -3,6 +3,9 @@ SPDX-FileCopyrightText: 2014 Till Theato <root@ttill.de>
+ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+ */
+ 
++#ifdef __EMSCRIPTEN__
++#include "wasm/wasmsupport.h"
++#endif
+ #include "projectmanager.h"
+ #include "bin/bin.h"
+ #include "bin/projectclip.h"
+@@ -720,6 +723,9 @@ bool ProjectManager::saveFile()
+     if (result) {
+         // Only discard the autosave once the project was safely written, it might be the only copy otherwise
+         m_project->m_autosave->resize(0);
++#ifdef Q_OS_WASM
++        WasmSupport::persist();
++#endif
+     }
+     return result;
+ }
+diff --git a/src/render/renderserver.h b/src/render/renderserver.h
+index b956806..3de3ae4 100644
+--- a/src/render/renderserver.h
++++ b/src/render/renderserver.h
+@@ -8,6 +8,9 @@
+ #include <QJsonObject>
+ #include <QLocalServer>
+ #include <QLocalSocket>
++#ifdef Q_OS_WASM
++#include <wasm_localsocket.h>
++#endif
+ #include <QPointer>
+ #include <QProcess>
+ 
+diff --git a/src/timeline2/view/timelinewidget.cpp b/src/timeline2/view/timelinewidget.cpp
+index bc5a564..1a92ba8 100644
+--- a/src/timeline2/view/timelinewidget.cpp
++++ b/src/timeline2/view/timelinewidget.cpp
+@@ -317,7 +317,9 @@ void TimelineWidget::setModel(const std::shared_ptr<TimelineItemModel> &model, M
+ 
+ void TimelineWidget::emitMousePos(int offset)
+ {
+-    Q_EMIT updateTimelineMousePos(int((offset + mapFromGlobal(QCursor::pos()).x()) / timelineController.scaleFactor()), timelineController.duration());
++    const QPoint pos = mapFromGlobal(QCursor::pos());
++    // In a browser, the pointer position is unknown until the first mouse event
++    Q_EMIT updateTimelineMousePos(rect().contains(pos) ? int((offset + pos.x()) / timelineController.scaleFactor()) : -1, timelineController.duration());
+ }
+ 
+ void TimelineWidget::mousePressEvent(QMouseEvent *event)
+diff --git a/src/wasm/StaticImports.qml b/src/wasm/StaticImports.qml
+new file mode 100644
+index 0000000..ad411ce
+--- /dev/null
++++ b/src/wasm/StaticImports.qml
+@@ -0,0 +1,18 @@
++// Not loaded at run time. Qt's import scanner reads this file to link the listed modules statically.
++import QtQuick
++import QtQuick.Controls
++import QtQuick.Controls.Fusion
++import QtQuick.Controls.Basic
++import QtQuick.Dialogs
++import QtQuick.Effects
++import QtQuick.Layouts
++import QtQuick.Shapes
++import QtQuick.Window
++import QtQml.Models
++import QtMultimedia
++import org.kde.ki18n
++import org.kde.kirigami
++import org.kde.kirigami.delegates
++import org.kde.newstuff
++import org.kde.purpose
++Item {}
+diff --git a/src/wasm/staticplugins.cpp b/src/wasm/staticplugins.cpp
+new file mode 100644
+index 0000000..4da6e1a
+--- /dev/null
++++ b/src/wasm/staticplugins.cpp
+@@ -0,0 +1,46 @@
++/*
++    SPDX-FileCopyrightText: 2026 Kdenlive WebAssembly port
++    SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++// Plugins that are loaded dynamically in a desktop build
++#include <QtPlugin>
++Q_IMPORT_PLUGIN(KIconEnginePlugin)
++Q_IMPORT_PLUGIN(KIOPluginFactory)
++// QML modules built with KDE's macros. Qt's import scanner handles the others.
++Q_IMPORT_PLUGIN(QmlPlugins) // org.kde.newstuff
++Q_IMPORT_PLUGIN(org_kde_newstuff_privatePlugin)
++Q_IMPORT_PLUGIN(org_kde_purposePlugin)
++// Breeze widget style and the matching Qt Quick Controls style
++Q_IMPORT_PLUGIN(StylePlugin)
++Q_IMPORT_PLUGIN(KirigamiPlasmaFactory)
++Q_IMPORT_PLUGIN(org_kde_desktopPlugin)
++Q_IMPORT_PLUGIN(org_kde_desktop_privatePlugin)
++Q_IMPORT_PLUGIN(org_kde_qqc2desktopstyle_privatePlugin)
++Q_IMPORT_PLUGIN(org_kde_sonnetPlugin)
++
++// Resources in static libraries have to be registered explicitly
++void initStaticResources()
++{
++    Q_INIT_RESOURCE(color_schemes);
++    Q_INIT_RESOURCE(licenses);
++    Q_INIT_RESOURCE(hicolor);
++    Q_INIT_RESOURCE(templates);
++    Q_INIT_RESOURCE(resources);
++    Q_INIT_RESOURCE(standard_plugin_types);
++    Q_INIT_RESOURCE(fallback_menu);
++    Q_INIT_RESOURCE(icons);
++    Q_INIT_RESOURCE(kcharselect_data);
++    Q_INIT_RESOURCE(kxmlgui);
++    Q_INIT_RESOURCE(kddockwidgets_resources);
++    Q_INIT_RESOURCE(newstuffqmlplugin_raw_qml_0);
++    Q_INIT_RESOURCE(newstuffqmlplugin_raw_qml_1);
++    Q_INIT_RESOURCE(newstuffqmlplugin_raw_qml_2);
++    Q_INIT_RESOURCE(newstuffqmlplugin_raw_qml_3);
++    Q_INIT_RESOURCE(newstuffqmlplugin_raw_qml_4);
++    Q_INIT_RESOURCE(qmake_org_kde_newstuff);
++    Q_INIT_RESOURCE(qmake_org_kde_newstuff_private);
++    Q_INIT_RESOURCE(qmlcache_newstuffqmlplugin);
++    Q_INIT_RESOURCE(purposequickplugin_raw_qml_0);
++    Q_INIT_RESOURCE(qmake_org_kde_purpose);
++    Q_INIT_RESOURCE(qmlcache_purposequickplugin);
++}
+diff --git a/src/wasm/wasmsupport.cpp b/src/wasm/wasmsupport.cpp
+new file mode 100644
+index 0000000..e5d0219
+--- /dev/null
++++ b/src/wasm/wasmsupport.cpp
+@@ -0,0 +1,197 @@
++/*
++    SPDX-FileCopyrightText: 2026 Kdenlive WebAssembly port
++    SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++#include "wasmsupport.h"
++#include "bin/bin.h"
++#include "core.h"
++#include "doc/kdenlivedoc.h"
++#include "mainwindow.h"
++#include "project/projectmanager.h"
++
++#include <QApplication>
++#include <QDir>
++#include <QDirIterator>
++#include <QFont>
++#include <QFontDatabase>
++#include <QMap>
++#include <QProcess>
++#include <QUrl>
++#include <emscripten.h>
++#include <signal.h>
++
++extern "C" {
++#include <libavutil/log.h>
++int melt_main(int argc, char **argv);
++volatile sig_atomic_t *melt_stop_flag(void);
++int ffmpeg_main(int argc, char **argv);
++void ffmpeg_reset_state(void);
++void ffmpeg_request_stop(void);
++}
++int kdenlive_render_main(WasmProgramContext &context, const QStringList &arguments);
++
++namespace {
++struct CArgs
++{
++    QList<QByteArray> store;
++    std::vector<char *> argv;
++    explicit CArgs(const QStringList &args)
++    {
++        for (const QString &a : args) store << a.toUtf8();
++        for (QByteArray &a : store) argv.push_back(a.data());
++        argv.push_back(nullptr);
++    }
++    int argc() const { return int(store.size()); }
++};
++
++void avLog(void *avcl, int level, const char *fmt, va_list vl)
++{
++    static thread_local int prefix = 1;
++    char line[1024];
++    if (auto *ctx = static_cast<WasmProgramContext *>(wasm_proc_current())) {
++        if (level > av_log_get_level()) return;
++        const int n = av_log_format_line2(avcl, level, fmt, vl, line, sizeof line, &prefix);
++        ctx->write(2, line, qMin<size_t>(size_t(qMax(n, 0)), sizeof line - 1));
++    } else if (level <= AV_LOG_FATAL) {
++        av_log_format_line2(avcl, level, fmt, vl, line, sizeof line, &prefix);
++        fputs(line, stderr);
++    }
++}
++
++int runMelt(WasmProgramContext &ctx, const QStringList &args)
++{
++    volatile sig_atomic_t *stop = melt_stop_flag();
++    ctx.onStop([stop] { *stop = SIGTERM; });
++    CArgs c(args);
++    return melt_main(c.argc(), c.argv.data());
++}
++
++int runFfmpeg(WasmProgramContext &ctx, const QStringList &args)
++{
++    ffmpeg_reset_state();
++    ctx.onStop([] { ffmpeg_request_stop(); });
++    const int level = av_log_get_level();
++    av_log_set_level(AV_LOG_INFO);
++    av_log_set_callback(avLog);
++    CArgs c(args);
++    const int rc = ffmpeg_main(c.argc(), c.argv.data());
++    av_log_set_level(level);
++    return rc < 0 ? 1 : rc;
++}
++
++QMap<int, std::function<void(const QStringList &)>> pending;
++int nextRequest = 0;
++}
++
++// Entry points called from the host page (kdenlive-page.js)
++extern "C" {
++EMSCRIPTEN_KEEPALIVE void kdenlive_files_picked(int request, const char *paths)
++{
++    const auto done = pending.take(request);
++    const QStringList list = QString::fromUtf8(paths).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
++    if (done) QMetaObject::invokeMethod(qApp, [done, list] { done(list); }, Qt::QueuedConnection);
++}
++EMSCRIPTEN_KEEPALIVE void kdenlive_files_dropped(const char *paths)
++{
++    const QStringList list = QString::fromUtf8(paths).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
++    QMetaObject::invokeMethod(
++        qApp,
++        [list] {
++            if (!pCore || !pCore->window()) return;
++            QList<QUrl> clips;
++            for (const QString &p : list) {
++                if (p.endsWith(QLatin1String(".kdenlive"))) {
++                    pCore->projectManager()->openFile(QUrl::fromLocalFile(p));
++                    return;
++                }
++                clips << QUrl::fromLocalFile(p);
++            }
++            if (pCore->bin()) pCore->bin()->droppedUrls(clips);
++        },
++        Qt::QueuedConnection);
++}
++EMSCRIPTEN_KEEPALIVE int kdenlive_has_unsaved_changes()
++{
++    return pCore && pCore->currentDoc() && pCore->currentDoc()->isModified();
++}
++}
++
++void WasmSupport::setup()
++{
++    // Calls one of the entry points above with a string argument
++    EM_ASM({
++        Module.kdenliveCall = (name, id, text) => {
++            const p = stringToNewUTF8(text);
++            if (id === null) Module['_' + name](p); else Module['_' + name](id, p);
++            _free(p);
++        };
++    });
++    // Browsers start workers only while the main thread is idle. Keep spare workers available, otherwise a job that
++    // creates a thread while the main thread waits for that job would deadlock.
++    EM_ASM({
++        const P = Module.wasmThreads = PThread;
++        P.spare = 16;
++        setInterval(() => {
++            for (let n = P.unusedWorkers.length; n < P.spare && n + P.runningWorkers.length < 192; n++) {
++                P.allocateUnusedWorker();
++                P.loadWasmModuleToWorker(P.unusedWorkers[P.unusedWorkers.length - 1]);
++            }
++        }, 100);
++    });
++    qputenv("HOME", "/home/web_user");
++    qputenv("USER", "web_user");
++    qputenv("PATH", "/usr/bin");
++    qputenv("XDG_DATA_DIRS", "/usr/share");
++    qputenv("XDG_CONFIG_DIRS", "/etc/xdg");
++    qputenv("XDG_RUNTIME_DIR", "/tmp/runtime");
++    qputenv("MLT_REPOSITORY", "/usr/lib/mlt-7");
++    qputenv("MLT_DATA", "/usr/share/mlt-7");
++    qputenv("MLT_PROFILES_PATH", "/usr/share/mlt-7/profiles");
++    qputenv("MLT_PRESETS_PATH", "/usr/share/mlt-7/presets");
++    qputenv("FREI0R_PATH", "/usr/lib/frei0r-1");
++    qputenv("FONTCONFIG_PATH", "/etc/fonts");
++    for (const char *d : {"/tmp/runtime", "/home/web_user/Media", "/home/web_user/Videos", "/home/web_user/.config", "/home/web_user/.local/share"}) {
++        QDir().mkpath(QString::fromLatin1(d));
++    }
++    // The browser's file dialogs cannot access the virtual file system
++    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
++    wasmRegisterProgram(QStringLiteral("melt-7"), runMelt);
++    wasmRegisterProgram(QStringLiteral("ffmpeg"), runFfmpeg, /*exclusive*/ true);
++    wasmRegisterProgram(QStringLiteral("kdenlive_render"), kdenlive_render_main);
++}
++
++void WasmSupport::loadFonts()
++{
++    QDirIterator it(QStringLiteral("/usr/share/fonts"), {QStringLiteral("*.ttf"), QStringLiteral("*.otf")}, QDir::Files, QDirIterator::Subdirectories);
++    while (it.hasNext()) QFontDatabase::addApplicationFont(it.next());
++    QFont font(QStringLiteral("Noto Sans"), 10);
++    QApplication::setFont(font);
++}
++
++void WasmSupport::windowReady()
++{
++    EM_ASM({ if (Module.kdenliveReady) Module.kdenliveReady(); });
++}
++
++void WasmSupport::pickFiles(const QString &accept, bool multiple, std::function<void(const QStringList &)> done)
++{
++    const int id = ++nextRequest;
++    pending.insert(id, std::move(done));
++    EM_ASM({ Module.kdenlivePickFiles($0, UTF8ToString($1), !!$2); }, id, accept.toUtf8().constData(), multiple);
++}
++
++void WasmSupport::download(const QString &path)
++{
++    // Callable from any thread. The JavaScript code frees the string.
++    MAIN_THREAD_ASYNC_EM_ASM({ const p = UTF8ToString($0); _free($0); Module.kdenliveDownload(p); }, strdup(path.toUtf8().constData()));
++}
++
++void WasmSupport::persist()
++{
++    MAIN_THREAD_ASYNC_EM_ASM({ if (Module.kdenlivePersist) Module.kdenlivePersist(); });
++}
++
++void WasmSupport::restart()
++{
++    EM_ASM({ Module.kdenliveRestart(); });
++}
+diff --git a/src/wasm/wasmsupport.h b/src/wasm/wasmsupport.h
+new file mode 100644
+index 0000000..929d342
+--- /dev/null
++++ b/src/wasm/wasmsupport.h
+@@ -0,0 +1,27 @@
++/*
++    SPDX-FileCopyrightText: 2026 Kdenlive WebAssembly port
++    SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++#pragma once
++#include <QString>
++#include <QStringList>
++#include <functional>
++
++/** Platform support for the WebAssembly build. */
++namespace WasmSupport {
++/** Set the environment and register the in-process programs. Must be called at the start of main(). */
++void setup();
++/** Register the fonts in /usr/share/fonts with Qt. libass finds them through Fontconfig. */
++void loadFonts();
++/** Notify the page that the main window is available. */
++void windowReady();
++/** Open the browser's file picker. The selected files are copied to ~/Media before @p done is called.
++    The list is empty if the user cancelled. */
++void pickFiles(const QString &accept, bool multiple, std::function<void(const QStringList &)> done);
++/** Download a file of the virtual file system to the user's computer. */
++void download(const QString &path);
++/** Write projects and settings to the browser storage. */
++void persist();
++/** Restart the application by reloading the page. */
++void restart();
++}

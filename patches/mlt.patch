@@ -1,0 +1,561 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 08b550c..fe2beaf 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -12,6 +12,7 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+     set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+ endif()
+ 
++set(MLT_LIBRARY_TYPE SHARED CACHE STRING "Type of the core libraries")
+ option(GPL "Enable GPLv2 components" ON)
+ option(GPL3 "Enable GPLv3 components" ON)
+ option(BUILD_TESTING "Enable tests" OFF)
+@@ -142,7 +143,7 @@ list(APPEND MLT_COMPILE_OPTIONS "")
+ 
+ # MSVC cl doesn't support GNU inline assembly (but MSVC-compatible clang-cl does)
+ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "i686|x86|x86_64|AMD64")
++  if(NOT EMSCRIPTEN AND (CMAKE_SYSTEM_PROCESSOR MATCHES "i686|x86|x86_64|AMD64"))
+     set(CPU_MMX ON)
+     set(CPU_SSE ON)
+     set(CPU_SSE2 ON)
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 5991918..ee4f88f 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -1,5 +1,7 @@
+ add_subdirectory(framework)
+-add_subdirectory(melt)
++if(NOT EMSCRIPTEN)
++  add_subdirectory(melt)
++endif()
+ add_subdirectory(mlt++)
+ add_subdirectory(modules)
+ 
+diff --git a/src/framework/CMakeLists.txt b/src/framework/CMakeLists.txt
+index a4b4d06..e1cc3e3 100644
+--- a/src/framework/CMakeLists.txt
++++ b/src/framework/CMakeLists.txt
+@@ -33,7 +33,7 @@ set(MLT_PUBLIC_HEADERS
+   mlt_version.h
+ )
+ 
+-add_library(mlt SHARED
++add_library(mlt ${MLT_LIBRARY_TYPE}
+   mlt_animation.c
+   mlt_audio.c
+   mlt_cache.c
+@@ -146,7 +146,10 @@ if(WIN32)
+ endif()
+ 
+ if(NOT (WIN32 OR RELOCATABLE))
+-  if(APPLE)
++  if(EMSCRIPTEN)
++    # locations inside the virtual filesystem
++    target_compile_definitions(mlt PRIVATE PREFIX_DATA="/usr/share/mlt-${MLT_VERSION_MAJOR}" PREFIX_LIB="/usr/lib/mlt-${MLT_VERSION_MAJOR}")
++  elseif(APPLE)
+     target_compile_definitions(mlt PRIVATE PREFIX_DATA="${CMAKE_INSTALL_FULL_DATADIR}/mlt" PREFIX_LIB="${CMAKE_INSTALL_FULL_LIBDIR}/mlt")
+   else()
+     target_compile_definitions(mlt PRIVATE PREFIX_DATA="${CMAKE_INSTALL_FULL_DATADIR}/mlt-${MLT_VERSION_MAJOR}" PREFIX_LIB="${CMAKE_INSTALL_FULL_LIBDIR}/mlt-${MLT_VERSION_MAJOR}")
+diff --git a/src/framework/mlt_chain.c b/src/framework/mlt_chain.c
+index fafb93d..74fa246 100644
+--- a/src/framework/mlt_chain.c
++++ b/src/framework/mlt_chain.c
+@@ -52,8 +52,8 @@ typedef struct
+ static int producer_get_frame(mlt_producer parent, mlt_frame_ptr frame, int index);
+ static int producer_probe(mlt_producer parent);
+ static void relink_chain(mlt_chain self);
+-static void chain_property_changed(mlt_service owner, mlt_chain self, char *name);
+-static void source_property_changed(mlt_service owner, mlt_chain self, char *name);
++static void chain_property_changed(mlt_service owner, mlt_chain self, mlt_event_data event_data);
++static void source_property_changed(mlt_service owner, mlt_chain self, mlt_event_data event_data);
+ 
+ /** Construct a chain.
+  *
+@@ -569,8 +569,9 @@ static void relink_chain(mlt_chain self)
+     }
+ }
+ 
+-static void chain_property_changed(mlt_service owner, mlt_chain self, char *name)
++static void chain_property_changed(mlt_service owner, mlt_chain self, mlt_event_data event_data)
+ {
++    const char *name = mlt_event_data_to_string(event_data);
+     mlt_chain_base *base = self->local;
+     if (!base->source)
+         return;
+@@ -584,8 +585,9 @@ static void chain_property_changed(mlt_service owner, mlt_chain self, char *name
+     }
+ }
+ 
+-static void source_property_changed(mlt_service owner, mlt_chain self, char *name)
++static void source_property_changed(mlt_service owner, mlt_chain self, mlt_event_data event_data)
+ {
++    const char *name = mlt_event_data_to_string(event_data);
+     mlt_chain_base *base = self->local;
+     if (mlt_properties_get_int(base->source_parameters, name) || !strncmp(name, "meta.", 5)) {
+         // The source producer might change its own parameters.
+diff --git a/src/framework/mlt_consumer.c b/src/framework/mlt_consumer.c
+index d8b851e..0574346 100644
+--- a/src/framework/mlt_consumer.c
++++ b/src/framework/mlt_consumer.c
+@@ -1762,7 +1762,7 @@ void mlt_consumer_close(mlt_consumer self)
+ {
+     if (self != NULL && mlt_properties_dec_ref(MLT_CONSUMER_PROPERTIES(self)) <= 0) {
+         // Get the childs close function
+-        void (*consumer_close)() = self->close;
++        void (*consumer_close)(mlt_consumer) = self->close;
+ 
+         if (consumer_close) {
+             // Just in case...
+diff --git a/src/framework/mlt_events.c b/src/framework/mlt_events.c
+index 76edd2d..76e8599 100644
+--- a/src/framework/mlt_events.c
++++ b/src/framework/mlt_events.c
+@@ -378,7 +378,7 @@ typedef struct
+  * \param pair a condition pair
+  */
+ 
+-static void mlt_events_listen_for(mlt_properties self, condition_pair *pair)
++static void mlt_events_listen_for(mlt_properties self, condition_pair *pair, mlt_event_data event_data)
+ {
+     pthread_mutex_lock(&pair->mutex);
+     pthread_cond_signal(&pair->cond);
+diff --git a/src/framework/mlt_multitrack.c b/src/framework/mlt_multitrack.c
+index 6a970ca..e61e2ac 100644
+--- a/src/framework/mlt_multitrack.c
++++ b/src/framework/mlt_multitrack.c
+@@ -157,7 +157,7 @@ void mlt_multitrack_refresh(mlt_multitrack self)
+  * \param self a multitrack
+  */
+ 
+-static void mlt_multitrack_listener(mlt_producer producer, mlt_multitrack self)
++static void mlt_multitrack_listener(mlt_producer producer, mlt_multitrack self, mlt_event_data event_data)
+ {
+     mlt_multitrack_refresh(self);
+ }
+diff --git a/src/framework/mlt_playlist.c b/src/framework/mlt_playlist.c
+index 795e711..859e0e9 100644
+--- a/src/framework/mlt_playlist.c
++++ b/src/framework/mlt_playlist.c
+@@ -234,7 +234,7 @@ static int mlt_playlist_virtual_refresh(mlt_playlist self)
+  * \param self a playlist
+  */
+ 
+-static void mlt_playlist_listener(mlt_producer producer, mlt_playlist self)
++static void mlt_playlist_listener(mlt_producer producer, mlt_playlist self, mlt_event_data event_data)
+ {
+     mlt_playlist_virtual_refresh(self);
+ }
+diff --git a/src/framework/mlt_producer.c b/src/framework/mlt_producer.c
+index 0c87b30..bc02541 100644
+--- a/src/framework/mlt_producer.c
++++ b/src/framework/mlt_producer.c
+@@ -38,7 +38,7 @@
+ 
+ static int producer_get_frame(mlt_service self, mlt_frame_ptr frame, int index);
+ static void mlt_producer_property_changed(mlt_service owner, mlt_producer self, mlt_event_data);
+-static void mlt_producer_service_changed(mlt_service owner, mlt_producer self);
++static void mlt_producer_service_changed(mlt_service owner, mlt_producer self, mlt_event_data event_data);
+ 
+ /* for debugging */
+ //#define _MLT_PRODUCER_CHECKS_ 1
+@@ -150,7 +150,7 @@ static void mlt_producer_property_changed(mlt_service owner,
+  * \param self the producer
+  */
+ 
+-static void mlt_producer_service_changed(mlt_service owner, mlt_producer self)
++static void mlt_producer_service_changed(mlt_service owner, mlt_producer self, mlt_event_data event_data)
+ {
+     mlt_events_fire(MLT_PRODUCER_PROPERTIES(mlt_producer_cut_parent(self)),
+                     "producer-changed",
+diff --git a/src/framework/mlt_repository.c b/src/framework/mlt_repository.c
+index b82a347..baf542c 100644
+--- a/src/framework/mlt_repository.c
++++ b/src/framework/mlt_repository.c
+@@ -27,7 +27,11 @@
+ #include "mlt_tokeniser.h"
+ 
+ #include <dirent.h>
++#ifdef __EMSCRIPTEN__
++#include "wasm_dl.h"
++#else
+ #include <dlfcn.h>
++#endif
+ #include <limits.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -59,6 +63,17 @@ struct mlt_repository_s
+  * \return a new repository or NULL if failed
+  */
+ 
++/* Callbacks with the exact signatures they are called through, as required by WebAssembly */
++static void module_close(void *object)
++{
++    dlclose(object);
++}
++
++static char *serialise_yaml(void *properties, int length)
++{
++    return mlt_properties_serialise_yaml(properties);
++}
++
+ mlt_repository mlt_repository_init(const char *directory)
+ {
+     // Safety check
+@@ -169,7 +184,7 @@ mlt_repository mlt_repository_init(const char *directory)
+                                         object_name,
+                                         object,
+                                         0,
+-                                        (mlt_destructor) dlclose,
++                                        module_close,
+                                         NULL);
+                 ++plugin_count;
+             } else {
+@@ -489,7 +504,7 @@ mlt_properties mlt_repository_metadata(mlt_repository self,
+                                             metadata,
+                                             0,
+                                             dtor,
+-                                            (mlt_serialiser) mlt_properties_serialise_yaml);
++                                            serialise_yaml);
+                 }
+             }
+         }
+diff --git a/src/framework/mlt_service.c b/src/framework/mlt_service.c
+index 24bc803..f176c0f 100644
+--- a/src/framework/mlt_service.c
++++ b/src/framework/mlt_service.c
+@@ -656,7 +656,7 @@ int mlt_service_get_frame(mlt_service self, mlt_frame_ptr frame, int index)
+  * \param self the service on which the "service-changed" event is fired
+  */
+ 
+-static void mlt_service_filter_changed(mlt_service owner, mlt_service self)
++static void mlt_service_filter_changed(mlt_service owner, mlt_service self, mlt_event_data event_data)
+ {
+     mlt_events_fire(MLT_SERVICE_PROPERTIES(self), "service-changed", mlt_event_data_none());
+ }
+diff --git a/src/framework/mlt_tractor.c b/src/framework/mlt_tractor.c
+index 66c9511..37f6740 100644
+--- a/src/framework/mlt_tractor.c
++++ b/src/framework/mlt_tractor.c
+@@ -36,7 +36,7 @@
+ */
+ 
+ static int producer_get_frame(mlt_producer parent, mlt_frame_ptr frame, int track);
+-static void mlt_tractor_listener(mlt_multitrack tracks, mlt_tractor self);
++static void mlt_tractor_listener(mlt_multitrack tracks, mlt_tractor self, mlt_event_data event_data);
+ 
+ /** Construct a tractor without a field or multitrack.
+  *
+@@ -210,7 +210,7 @@ void mlt_tractor_refresh(mlt_tractor self)
+                                 mlt_properties_get_position(multitrack_props, "length"));
+ }
+ 
+-static void mlt_tractor_listener(mlt_multitrack tracks, mlt_tractor self)
++static void mlt_tractor_listener(mlt_multitrack tracks, mlt_tractor self, mlt_event_data event_data)
+ {
+     mlt_tractor_refresh(self);
+ }
+diff --git a/src/melt/melt.c b/src/melt/melt.c
+index 4a0a304..36fb0d9 100644
+--- a/src/melt/melt.c
++++ b/src/melt/melt.c
+@@ -44,8 +44,18 @@
+ 
+ #include "io.h"
+ 
++#ifdef __EMSCRIPTEN__
++static _Thread_local mlt_producer melt = NULL;
++static _Thread_local volatile sig_atomic_t stop_signum = 0;
++volatile sig_atomic_t *melt_stop_flag(void)
++{
++    stop_signum = 0;
++    return &stop_signum;
++}
++#else
+ static mlt_producer melt = NULL;
+ static volatile sig_atomic_t stop_signum = 0;
++#endif
+ 
+ static void stop_handler(int signum)
+ {
+@@ -476,7 +486,7 @@ static void transport(mlt_producer producer, mlt_consumer consumer)
+                     "+---------------------------------------------------------------------+\n");
+         }
+ 
+-        while (mlt_properties_get_int(properties, "done") == 0
++        while (mlt_properties_get_int(properties, "done") == 0 && !stop_signum
+                && !mlt_consumer_is_stopped(consumer)) {
+             int value = (silent || progress || is_getc) ? -1 : term_read();
+             if (is_getc) {
+@@ -729,7 +739,7 @@ static void query_vcodecs()
+     }
+ }
+ 
+-static void on_fatal_error(mlt_properties owner, mlt_consumer consumer)
++static void on_fatal_error(mlt_properties owner, mlt_consumer consumer, mlt_event_data event_data)
+ {
+     mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "done", 1);
+     mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "melt_error", 1);
+diff --git a/src/mlt++/CMakeLists.txt b/src/mlt++/CMakeLists.txt
+index c39ae90..f5b3eee 100644
+--- a/src/mlt++/CMakeLists.txt
++++ b/src/mlt++/CMakeLists.txt
+@@ -29,7 +29,7 @@ set(MLTPP_PUBLIC_HEADERS
+   MltTransition.h
+ )
+ 
+-add_library(mlt++ SHARED
++add_library(mlt++ ${MLT_LIBRARY_TYPE}
+   MltAnimation.cpp
+   MltAudio.cpp
+   MltChain.cpp
+diff --git a/src/modules/CMakeLists.txt b/src/modules/CMakeLists.txt
+index afc8709..ba28676 100644
+--- a/src/modules/CMakeLists.txt
++++ b/src/modules/CMakeLists.txt
+@@ -1,3 +1,15 @@
++if(EMSCRIPTEN)
++  # No dlopen: every module is a static library with its own registration symbol
++  function(add_library name type)
++    if(type STREQUAL "MODULE")
++      _add_library(${name} STATIC ${ARGN})
++      target_compile_definitions(${name} PRIVATE mlt_register=${name}_mlt_register)
++    else()
++      _add_library(${name} ${type} ${ARGN})
++    endif()
++  endfunction()
++endif()
++
+ add_subdirectory(core)
+ 
+ if(MOD_AVFORMAT)
+diff --git a/src/modules/avformat/consumer_avformat.c b/src/modules/avformat/consumer_avformat.c
+index 030b0b7..ead0f3b 100644
+--- a/src/modules/avformat/consumer_avformat.c
++++ b/src/modules/avformat/consumer_avformat.c
+@@ -316,6 +316,11 @@ static int consumer_start(mlt_consumer consumer);
+ static int consumer_stop(mlt_consumer consumer);
+ static int consumer_is_stopped(mlt_consumer consumer);
+ static void *consumer_thread(void *arg);
++
++static void close_file(void *file)
++{
++    fclose(file);
++}
+ static void consumer_close(mlt_consumer consumer);
+ 
+ /** Initialise the consumer.
+@@ -1166,7 +1171,7 @@ static AVStream *add_video_stream(mlt_consumer consumer,
+                                                 "_logfile",
+                                                 f,
+                                                 0,
+-                                                (mlt_destructor) fclose,
++                                                close_file,
+                                                 NULL);
+                 } else {
+                     /* read the log file */
+diff --git a/src/modules/avformat/producer_avformat.c b/src/modules/avformat/producer_avformat.c
+index 669d865..7ac3708 100644
+--- a/src/modules/avformat/producer_avformat.c
++++ b/src/modules/avformat/producer_avformat.c
+@@ -168,7 +168,7 @@ static int video_codec_init(producer_avformat self, int index, mlt_properties pr
+ static void get_audio_streams_info(producer_avformat self);
+ static mlt_audio_format pick_audio_format(int sample_fmt);
+ static int pick_av_pixel_format(int *pix_fmt, int full_range);
+-static void property_changed(mlt_service owner, producer_avformat self, char *name);
++static void property_changed(mlt_service owner, producer_avformat self, mlt_event_data event_data);
+ 
+ static int absolute_stream_index(AVFormatContext *context, enum AVMediaType media_type, int relative)
+ {
+@@ -2056,8 +2056,9 @@ static int pick_av_pixel_format(int *pix_fmt, int full_range)
+     return 0;
+ }
+ 
+-static void property_changed(mlt_service owner, producer_avformat self, char *name)
++static void property_changed(mlt_service owner, producer_avformat self, mlt_event_data event_data)
+ {
++    const char *name = mlt_event_data_to_string(event_data);
+     if (self && name && self->parent) {
+         mlt_properties properties = MLT_PRODUCER_PROPERTIES(self->parent);
+         if (!strcmp("color_range", name)) {
+diff --git a/src/modules/frei0r/factory.c b/src/modules/frei0r/factory.c
+index bad201d..ceaf68f 100644
+--- a/src/modules/frei0r/factory.c
++++ b/src/modules/frei0r/factory.c
+@@ -24,7 +24,11 @@
+ 
+ #include "mltfrei0r_export.h"
+ #include <dirent.h>
++#ifdef __EMSCRIPTEN__
++#include "wasm_dl.h"
++#else
+ #include <dlfcn.h>
++#endif
+ #include <limits.h>
+ #include <math.h>
+ #include <stddef.h>
+@@ -179,7 +183,7 @@ static mlt_properties fill_param_info(mlt_service_type type, const char *service
+         return NULL;
+     void (*plginfo)(f0r_plugin_info_t *) = dlsym(handle, "f0r_get_plugin_info");
+     void (*param_info)(f0r_param_info_t *, int param_index) = dlsym(handle, "f0r_get_param_info");
+-    void (*f0r_init)(void) = dlsym(handle, "f0r_init");
++    int (*f0r_init)(void) = dlsym(handle, "f0r_init");
+     void (*f0r_deinit)(void) = dlsym(handle, "f0r_deinit");
+     f0r_instance_t (*f0r_construct)(unsigned int, unsigned int) = dlsym(handle, "f0r_construct");
+     void (*f0r_destruct)(f0r_instance_t) = dlsym(handle, "f0r_destruct");
+@@ -309,8 +313,9 @@ static mlt_properties fill_param_info(mlt_service_type type, const char *service
+ static void *load_lib(mlt_profile profile, mlt_service_type type, void *handle, const char *name)
+ {
+     int i = 0;
++    int (*f0r_init)(void);
+     void (*f0r_get_plugin_info)(f0r_plugin_info_t *), *f0r_construct, *f0r_update, *f0r_destruct,
+-        (*f0r_get_param_info)(f0r_param_info_t * info, int param_index), (*f0r_init)(void),
++        (*f0r_get_param_info)(f0r_param_info_t * info, int param_index),
+         *f0r_deinit,
+         (*f0r_set_param_value)(f0r_instance_t instance, f0r_param_t param, int param_index),
+         (*f0r_get_param_value)(f0r_instance_t instance, f0r_param_t param, int param_index),
+diff --git a/src/modules/frei0r/frei0r_helper.c b/src/modules/frei0r/frei0r_helper.c
+index 916e191..ce23dfb 100644
+--- a/src/modules/frei0r/frei0r_helper.c
++++ b/src/modules/frei0r/frei0r_helper.c
+@@ -348,7 +348,7 @@ void destruct(mlt_properties prop)
+             mlt_properties_clear(prop, mlt_properties_get_name(prop, i));
+         }
+     }
+-    void (*dlclose)(void *) = mlt_properties_get_data(prop, "_dlclose", NULL);
++    int (*dlclose)(void *) = mlt_properties_get_data(prop, "_dlclose", NULL);
+     void *handle = mlt_properties_get_data(prop, "_dlclose_handle", NULL);
+ 
+     if (handle && dlclose)
+diff --git a/src/modules/plus/ebur128/queue/sys/queue.h b/src/modules/plus/ebur128/queue/sys/queue.h
+index 21afeff..74ccea9 100644
+--- a/src/modules/plus/ebur128/queue/sys/queue.h
++++ b/src/modules/plus/ebur128/queue/sys/queue.h
+@@ -33,7 +33,9 @@
+ #ifndef _SYS_QUEUE_H_
+ #define	_SYS_QUEUE_H_
+ 
++#if __has_include(<sys/cdefs.h>)
+ #include <sys/cdefs.h>
++#endif
+ 
+ /*
+  * This file defines four types of data structures: singly-linked lists,
+diff --git a/src/modules/qt/consumer_qglsl.cpp b/src/modules/qt/consumer_qglsl.cpp
+index b5d4616..5008eeb 100644
+--- a/src/modules/qt/consumer_qglsl.cpp
++++ b/src/modules/qt/consumer_qglsl.cpp
+@@ -93,7 +93,7 @@ static void onThreadJoin(mlt_properties owner, mlt_consumer self, mlt_event_data
+     }
+ }
+ 
+-static void onThreadStarted(mlt_properties owner, mlt_consumer consumer)
++static void onThreadStarted(mlt_properties owner, mlt_consumer consumer, mlt_event_data)
+ {
+     mlt_service service = MLT_CONSUMER_SERVICE(consumer);
+     mlt_properties properties = MLT_CONSUMER_PROPERTIES(consumer);
+@@ -111,7 +111,7 @@ static void onThreadStarted(mlt_properties owner, mlt_consumer consumer)
+     }
+ }
+ 
+-static void onThreadStopped(mlt_properties owner, mlt_consumer consumer)
++static void onThreadStopped(mlt_properties owner, mlt_consumer consumer, mlt_event_data)
+ {
+     mlt_properties properties = MLT_CONSUMER_PROPERTIES(consumer);
+     mlt_filter filter = (mlt_filter) mlt_properties_get_data(properties, "glslManager", NULL);
+diff --git a/src/modules/qt/qimage_wrapper.cpp b/src/modules/qt/qimage_wrapper.cpp
+index 98e7d6d..e61f7a2 100644
+--- a/src/modules/qt/qimage_wrapper.cpp
++++ b/src/modules/qt/qimage_wrapper.cpp
+@@ -382,7 +382,7 @@ extern void make_tempfile(producer_qimage self, const char *xml)
+                                 "__temporary_file__",
+                                 fullname.data(),
+                                 0,
+-                                (mlt_destructor) unlink,
++                                [](void *file) { unlink(static_cast<const char *>(file)); },
+                                 NULL);
+     }
+ }
+diff --git a/src/modules/sdl2/CMakeLists.txt b/src/modules/sdl2/CMakeLists.txt
+index e46abb0..243c7e3 100644
+--- a/src/modules/sdl2/CMakeLists.txt
++++ b/src/modules/sdl2/CMakeLists.txt
+@@ -1,7 +1,7 @@
+ add_library(mltsdl2 MODULE
+   common.c
+   consumer_sdl2_audio.c
+-  consumer_sdl2.c
++  $<$<NOT:$<BOOL:${EMSCRIPTEN}>>:consumer_sdl2.c>
+   factory.c
+ )
+ 
+diff --git a/src/modules/sdl2/consumer_sdl2_audio.c b/src/modules/sdl2/consumer_sdl2_audio.c
+index 1fac31f..e5686ff 100644
+--- a/src/modules/sdl2/consumer_sdl2_audio.c
++++ b/src/modules/sdl2/consumer_sdl2_audio.c
+@@ -66,6 +66,7 @@ struct consumer_sdl_s
+     pthread_mutex_t refresh_mutex;
+     int refresh_count;
+     int is_purge;
++    SDL_AudioDeviceID device; // open device, closed in consumer_stop()
+ #ifdef _WIN32
+     int no_quit_subsystem;
+ #endif
+@@ -234,6 +235,10 @@ int consumer_stop(mlt_consumer parent)
+         pthread_mutex_lock(&self->audio_mutex);
+         pthread_cond_broadcast(&self->audio_cond);
+         pthread_mutex_unlock(&self->audio_mutex);
++        if (self->device) {
++            SDL_CloseAudioDevice(self->device);
++            self->device = 0;
++        }
+ #ifdef _WIN32
+         if (!self->no_quit_subsystem)
+ #endif
+@@ -346,6 +351,10 @@ static int consumer_play_audio(consumer_sdl self, mlt_frame frame, int init_audi
+         request.callback = sdl_fill_audio;
+         request.userdata = (void *) self;
+ 
++        if (self->device) {
++            SDL_CloseAudioDevice(self->device);
++            self->device = 0;
++        }
+         dev = sdl2_open_audio(&request, &got);
+         if (dev == 0) {
+             mlt_log_error(MLT_CONSUMER_SERVICE(self), "SDL failed to open audio\n");
+@@ -372,6 +381,7 @@ static int consumer_play_audio(consumer_sdl self, mlt_frame frame, int init_audi
+                          SDL_GetCurrentAudioDriver(),
+                          got.channels,
+                          got.freq);
++            self->device = dev;
+             SDL_PauseAudioDevice(dev, 0);
+             init_audio = 0;
+             self->out_channels = got.channels;
+diff --git a/src/modules/sdl2/factory.c b/src/modules/sdl2/factory.c
+index 8b595bd..75cb724 100644
+--- a/src/modules/sdl2/factory.c
++++ b/src/modules/sdl2/factory.c
+@@ -40,8 +40,10 @@ static mlt_properties metadata(mlt_service_type type, const char *id, void *data
+ 
+ MLTSDL2_EXPORT MLT_REPOSITORY
+ {
++#ifndef __EMSCRIPTEN__
+     MLT_REGISTER(mlt_service_consumer_type, "sdl2", consumer_sdl2_init);
+     MLT_REGISTER_METADATA(mlt_service_consumer_type, "sdl2", metadata, "consumer_sdl2.yml");
++#endif
+     MLT_REGISTER(mlt_service_consumer_type, "sdl2_audio", consumer_sdl2_audio_init);
+     MLT_REGISTER_METADATA(mlt_service_consumer_type,
+                           "sdl2_audio",
+diff --git a/src/modules/xine/filter_deinterlace.c b/src/modules/xine/filter_deinterlace.c
+index 9c83f75..0ccf8b6 100644
+--- a/src/modules/xine/filter_deinterlace.c
++++ b/src/modules/xine/filter_deinterlace.c
+@@ -412,7 +412,7 @@ static mlt_frame deinterlace_process(mlt_filter filter, mlt_frame frame)
+     return frame;
+ }
+ 
+-static void on_service_changed(mlt_service owner, mlt_service filter)
++static void on_service_changed(mlt_service owner, mlt_service filter, mlt_event_data event_data)
+ {
+     mlt_service service = mlt_properties_get_data(MLT_SERVICE_PROPERTIES(filter), "service", NULL);
+     mlt_properties_set_int(MLT_SERVICE_PROPERTIES(service), "_need_previous_next", 1);

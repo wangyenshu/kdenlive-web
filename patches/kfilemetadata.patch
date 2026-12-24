@@ -1,0 +1,16 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index f14a224..2bae0e2 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -118,9 +118,11 @@ ecm_installed_library_check_version_preprocessor_macros(KF6FileMetaData
+     PREFIX KFILEMETADATA
+ )
+ 
++if(NOT EMSCRIPTEN) # plugins
+ add_subdirectory(extractors)
+ 
+ add_subdirectory(writers)
++endif()
+ 
+ ecm_qt_install_logging_categories(
+     EXPORT KFILEMETADATA

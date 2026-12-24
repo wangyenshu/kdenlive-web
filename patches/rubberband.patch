@@ -1,0 +1,13 @@
+diff --git a/src/common/mathmisc.h b/src/common/mathmisc.h
+index d8bcc14..a9f71de 100644
+--- a/src/common/mathmisc.h
++++ b/src/common/mathmisc.h
+@@ -23,6 +23,8 @@
+ 
+ #ifndef RUBBERBAND_MATHMISC_H
+ #define RUBBERBAND_MATHMISC_H
++#include <cstddef>
++using std::size_t;
+ 
+ #include "sysutils.h"
+ 

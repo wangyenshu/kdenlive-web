@@ -1,0 +1,55 @@
+diff --git a/fftools/ffmpeg.c b/fftools/ffmpeg.c
+index d38acff..4ec3593 100644
+--- a/fftools/ffmpeg.c
++++ b/fftools/ffmpeg.c
+@@ -988,6 +988,28 @@ static int64_t getmaxrss(void)
+ #endif
+ }
+ 
++#ifdef __EMSCRIPTEN__
++/* The tool is called as a function: restore its initial state and allow another thread to stop it */
++void ffmpeg_reset_options(void);
++void ffmpeg_reset_state(void);
++void ffmpeg_request_stop(void);
++void ffmpeg_reset_state(void)
++{
++    nb_input_files = nb_output_files = nb_filtergraphs = nb_decoders = 0;
++    received_sigterm = received_nb_signals = ffmpeg_exited = 0;
++    atomic_store(&transcode_init_done, 0);
++    atomic_store(&nb_output_dumped, 0);
++    copy_ts_first_pts = AV_NOPTS_VALUE;
++    vstats_file = NULL;
++    ffmpeg_reset_options();
++}
++void ffmpeg_request_stop(void)
++{
++    received_sigterm = SIGTERM;
++    received_nb_signals = 2;
++}
++#endif
++
+ int main(int argc, char **argv)
+ {
+     Scheduler *sch = NULL;
+diff --git a/fftools/ffmpeg_opt.c b/fftools/ffmpeg_opt.c
+index a256619..f690a39 100644
+--- a/fftools/ffmpeg_opt.c
++++ b/fftools/ffmpeg_opt.c
+@@ -2198,3 +2198,17 @@ const OptionDef options[] = {
+ 
+     { NULL, },
+ };
++
++#ifdef __EMSCRIPTEN__
++void ffmpeg_reset_options(void);
++void ffmpeg_reset_options(void)
++{
++    dts_delta_threshold = 10; dts_error_threshold = 3600*30; video_sync_method = VSYNC_AUTO;
++    frame_drop_threshold = 0; do_benchmark = do_benchmark_all = do_hex_dump = do_pkt_dump = 0;
++    copy_ts = start_at_zero = 0; copy_tb = -1; debug_ts = exit_on_error = abort_on_flags = 0;
++    print_stats = -1; stdin_interaction = 0; max_error_rate = 2.0/3;
++    filter_complex_nbthreads = filter_buffered_frames = 0; vstats_version = 2; print_graphs = 0;
++    auto_conversion_filters = 1; stats_period = 500000; file_overwrite = no_file_overwrite = 0;
++    ignore_unknown_streams = copy_unknown_streams = recast_media = 0;
++}
++#endif

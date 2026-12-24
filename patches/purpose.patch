@@ -1,0 +1,71 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f760cba..cf4bc85 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -27,7 +27,7 @@ include(ECMQmlModule)
+ include(ECMGenerateQDoc)
+ include(ECMInstalledLibraryCheck)
+ 
+-find_package(Qt6 ${REQUIRED_QT_VERSION} CONFIG REQUIRED Core Qml Gui Widgets Network Test)
++find_package(Qt6 ${REQUIRED_QT_VERSION} CONFIG REQUIRED Core Qml Gui Widgets Network)
+ 
+ # shall we use DBus?
+ # enabled per default on Linux & BSD systems
+@@ -53,9 +53,15 @@ set_package_properties(KAccounts6 PROPERTIES
+                        TYPE OPTIONAL
+ )
+ 
+-ecm_find_qmlmodule(org.kde.prison REQUIRED)
+-ecm_find_qmlmodule(org.kde.kitemmodels REQUIRED)
+-ecm_find_qmlmodule(org.kde.kcmutils REQUIRED)
++if(NOT EMSCRIPTEN)
++  ecm_find_qmlmodule(org.kde.prison REQUIRED)
++endif()
++if(NOT EMSCRIPTEN)
++  ecm_find_qmlmodule(org.kde.kitemmodels REQUIRED)
++endif()
++if(NOT EMSCRIPTEN)
++  ecm_find_qmlmodule(org.kde.kcmutils REQUIRED)
++endif()
+ 
+ ecm_setup_version(${KF_VERSION} VARIABLE_PREFIX PURPOSE
+                         VERSION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/purpose_version.h"
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index f8afc5e..4697070 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -116,10 +116,12 @@ ecm_installed_library_check_version_preprocessor_macros(KF6Purpose
+     PREFIX PURPOSE
+ )
+ 
+-add_subdirectory(plugins)
++if(NOT EMSCRIPTEN)
++    add_subdirectory(plugins)
++    add_subdirectory(fileitemactionplugin)
++endif()
+ add_subdirectory(quick)
+ add_subdirectory(widgets)
+-add_subdirectory(fileitemactionplugin)
+ 
+ if(HAVE_DBUS)
+     add_subdirectory(accounts)
+diff --git a/src/widgets/CMakeLists.txt b/src/widgets/CMakeLists.txt
+index 8ed3c54..4fe3d74 100644
+--- a/src/widgets/CMakeLists.txt
++++ b/src/widgets/CMakeLists.txt
+@@ -85,3 +85,15 @@ ecm_installed_library_check_include_strings(KF6PurposeWidgets
+ ecm_installed_library_check_version_preprocessor_macros(KF6PurposeWidgets
+     PREFIX PURPOSE
+ )
++
++if(EMSCRIPTEN)
++    # static build: export the embedded resources together with the library
++    function(purpose_install_resources)
++        foreach(res KF6PurposeWidgets_resources_1 KF6PurposeWidgets_resources_2)
++            if(TARGET ${res})
++                install(TARGETS ${res} EXPORT KF6PurposeTargets OBJECTS DESTINATION ${KDE_INSTALL_LIBDIR}/objects)
++            endif()
++        endforeach()
++    endfunction()
++    cmake_language(DEFER CALL purpose_install_resources)
++endif()

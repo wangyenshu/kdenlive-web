@@ -1,0 +1,31 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 386ecae..a50d83a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -108,7 +108,7 @@ function(build_Qt6)
+     include(KDEInstallDirs6)
+     include(KDECMakeSettings)
+ 
+-    if(UNIX AND NOT APPLE AND NOT ANDROID)
++    if(UNIX AND NOT APPLE AND NOT ANDROID AND NOT EMSCRIPTEN)
+         find_package(Qt6 ${REQUIRED_QT_VERSION} CONFIG REQUIRED DBus)
+         set(HAVE_QTDBUS ${Qt6DBus_FOUND})
+ 
+diff --git a/kstyle/CMakeLists.txt b/kstyle/CMakeLists.txt
+index 773ab80..9cd00e5 100644
+--- a/kstyle/CMakeLists.txt
++++ b/kstyle/CMakeLists.txt
+@@ -58,7 +58,12 @@ kconfig_add_kcfg_files(breeze_PART_SRCS ../kdecoration/breezesettings.kcfgc)
+ kconfig_add_kcfg_files(breeze_PART_SRCS breezestyleconfigdata.kcfgc)
+ 
+ 
+-add_library(breeze${QT_MAJOR_VERSION} MODULE ${breeze_PART_SRCS})
++if(EMSCRIPTEN)
++    add_library(breeze${QT_MAJOR_VERSION} STATIC ${breeze_PART_SRCS})
++    target_compile_definitions(breeze${QT_MAJOR_VERSION} PRIVATE QT_STATICPLUGIN)
++else()
++    add_library(breeze${QT_MAJOR_VERSION} MODULE ${breeze_PART_SRCS})
++endif()
+ 
+ ecm_qt_declare_logging_category(breeze${QT_MAJOR_VERSION}
+     HEADER

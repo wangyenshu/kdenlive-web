@@ -1,0 +1,47 @@
+diff --git a/common/cpu.c b/common/cpu.c
+index b2222e7..fc26689 100644
+--- a/common/cpu.c
++++ b/common/cpu.c
+@@ -25,6 +25,9 @@
+  * For more information, contact us at licensing@x264.com.
+  *****************************************************************************/
+ 
++#ifdef __EMSCRIPTEN__
++#include <emscripten/threading.h>
++#endif
+ #include "base.h"
+ 
+ #if SYS_CYGWIN || SYS_SunOS || SYS_OPENBSD
+@@ -443,6 +446,10 @@ int x264_cpu_num_processors( void )
+ #if !HAVE_THREAD
+     return 1;
+ 
++#elif defined(__EMSCRIPTEN__)
++    // each thread is a web worker with its own overhead, so limit the number on large machines
++    return X264_MIN( emscripten_num_logical_cores(), 16 );
++
+ #elif SYS_WINDOWS
+     return x264_pthread_num_processors_np();
+ 
+diff --git a/encoder/slicetype.c b/encoder/slicetype.c
+index 4df66c7..aa09b49 100644
+--- a/encoder/slicetype.c
++++ b/encoder/slicetype.c
+@@ -811,7 +811,8 @@ typedef struct
+     int *output_intra;
+ } x264_slicetype_slice_t;
+ 
+-static void slicetype_slice_cost( x264_slicetype_slice_t *s )
++/* called by x264_threadpool_run() through void *(*)(void *), so it has to return a pointer */
++static void *slicetype_slice_cost( x264_slicetype_slice_t *s )
+ {
+     x264_t *h = s->h;
+ 
+@@ -831,6 +832,7 @@ static void slicetype_slice_cost( x264_slicetype_slice_t *s )
+         for( h->mb.i_mb_x = start_x; h->mb.i_mb_x >= end_x; h->mb.i_mb_x-- )
+             slicetype_mb_cost( h, s->a, s->frames, s->p0, s->p1, s->b, s->dist_scale_factor,
+                                s->do_search, s->w, s->output_inter, s->output_intra );
++    return NULL;
+ }
+ 
+ static int slicetype_frame_cost( x264_t *h, x264_mb_analysis_t *a,

@@ -1,0 +1,19 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index d2bf5f7..056f57f 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -103,7 +103,13 @@ install(FILES
+ )
+ 
+ if(NOT IOS)
+-    add_library(KIconEnginePlugin MODULE kiconengineplugin.cpp)
++    if(EMSCRIPTEN)
++        # no dynamic plugins: the application imports this one with Q_IMPORT_PLUGIN
++        add_library(KIconEnginePlugin STATIC kiconengineplugin.cpp)
++        target_compile_definitions(KIconEnginePlugin PRIVATE QT_STATICPLUGIN)
++    else()
++        add_library(KIconEnginePlugin MODULE kiconengineplugin.cpp)
++    endif()
+     target_link_libraries(KIconEnginePlugin
+         PRIVATE
+             Qt6::Gui

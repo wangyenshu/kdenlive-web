@@ -1,0 +1,258 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3a2d3b9..8f8e0d6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -63,7 +63,7 @@ find_package(KF6I18n ${KF_DEP_VERSION} REQUIRED)
+ find_package(KF6Service ${KF_DEP_VERSION} REQUIRED)
+ find_package(KF6DocTools ${KF_DEP_VERSION})
+ find_package(KF6Solid ${KF_DEP_VERSION} REQUIRED) # for kio_trash
+-if (NOT ANDROID)
++if (NOT ANDROID AND NOT EMSCRIPTEN)
+     find_package(KF6Crash ${KF_DEP_VERSION} REQUIRED)
+ endif()
+ 
+@@ -98,7 +98,7 @@ set_package_properties(KF6DocTools PROPERTIES DESCRIPTION "Provides tools to gen
+                       )
+ 
+ set(REQUIRED_QT_VERSION 6.10.0)
+-find_package(Qt6 ${REQUIRED_QT_VERSION} CONFIG REQUIRED Widgets Network Concurrent Xml Test)
++find_package(Qt6 ${REQUIRED_QT_VERSION} CONFIG REQUIRED Widgets Network Concurrent Xml)
+ 
+ if (Qt6Gui_VERSION VERSION_GREATER_EQUAL "6.10.0")
+     find_package(Qt6GuiPrivate ${REQUIRED_QT_VERSION} REQUIRED NO_MODULE)
+diff --git a/KF6KIOConfig.cmake.in b/KF6KIOConfig.cmake.in
+index 5233a0d..aef9940 100644
+--- a/KF6KIOConfig.cmake.in
++++ b/KF6KIOConfig.cmake.in
+@@ -10,7 +10,9 @@ if (NOT @BUILD_SHARED_LIBS@)
+     find_dependency(KF6I18n "@KF_DEP_VERSION@")
+ 
+     if (NOT ANDROID)
+-        find_dependency(KF6Crash "@KF_DEP_VERSION@")
++        if(NOT EMSCRIPTEN)
++            find_dependency(KF6Crash "@KF_DEP_VERSION@")
++        endif()
+     endif()
+ 
+     if (@LibMount_FOUND@)
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 6c68a7f..43cb316 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -9,11 +9,13 @@ if (HAVE_QTDBUS)
+     add_subdirectory(kiod)
+     add_subdirectory(kssld)
+ endif()
+-add_subdirectory(kioworker)
++if(NOT EMSCRIPTEN)
++    add_subdirectory(kioworker)
++endif()
+ 
+ if (NOT KIOCORE_ONLY)
+     add_subdirectory(gui)
+-    if (NOT ANDROID)
++    if (NOT ANDROID AND NOT EMSCRIPTEN)
+         add_subdirectory(schemehandlers)
+     endif()
+ 
+@@ -27,7 +29,9 @@ if (NOT KIOCORE_ONLY)
+ 
+         if (NOT ANDROID)
+             add_subdirectory(filewidgets)
+-            add_subdirectory(urifilters)
++            if(NOT EMSCRIPTEN)
++                add_subdirectory(urifilters)
++            endif()
+         endif()
+ 
+         if(BUILD_DESIGNERPLUGIN AND HAVE_QTDBUS)
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index d44ddf8..f953d14 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -88,8 +88,8 @@ target_sources(KF6KIOCore PRIVATE
+   kfilefilter.cpp
+   koverlayiconplugin.cpp
+   openwith.cpp
+-  ksslcertificatemanager.cpp
+-  ksslerroruidata.cpp
++  $<$<NOT:$<BOOL:${EMSCRIPTEN}>>:ksslcertificatemanager.cpp>
++  $<$<NOT:$<BOOL:${EMSCRIPTEN}>>:ksslerroruidata.cpp>
+ )
+ 
+ set(KIOCore_HEADERS_dbus)
+@@ -200,7 +200,7 @@ PRIVATE
+  KF6::Service
+ )
+ 
+-if (NOT ANDROID)
++if (NOT ANDROID AND NOT EMSCRIPTEN)
+     target_link_libraries(KF6KIOCore PRIVATE KF6::Crash)
+ endif()
+ 
+diff --git a/src/core/slavebase.cpp b/src/core/slavebase.cpp
+index e00de22..44d7428 100644
+--- a/src/core/slavebase.cpp
++++ b/src/core/slavebase.cpp
+@@ -34,7 +34,7 @@
+ #include <KLocalizedString>
+ #include <QThread>
+ 
+-#ifndef Q_OS_ANDROID
++#if !defined(Q_OS_ANDROID) && !defined(Q_OS_WASM)
+ #include <KCrash>
+ #endif
+ 
+@@ -252,7 +252,7 @@ SlaveBase::SlaveBase(const QByteArray &protocol, std::unique_ptr<KIO::Connection
+ 
+ {
+     if (QThread::currentThread() == qApp->thread()) {
+-#ifndef Q_OS_ANDROID
++#if !defined(Q_OS_ANDROID) && !defined(Q_OS_WASM)
+         // Setup KCrash for crash reports, but not when running the worker in-app
+         if (QCoreApplication::arguments()[0].endsWith(QLatin1String("kioworker"))) {
+             KAboutData about(QStringLiteral("kioworker"), QString(), QStringLiteral(KIO_VERSION_STRING));
+diff --git a/src/core/worker.cpp b/src/core/worker.cpp
+index 88d14a8..569532d 100644
+--- a/src/core/worker.cpp
++++ b/src/core/worker.cpp
+@@ -17,6 +17,7 @@
+ #include <QFile>
+ #include <QLibraryInfo>
+ #include <QMutex>
++#include <QJsonObject>
+ #include <QPluginLoader>
+ #include <QProcess>
+ #include <QSet>
+@@ -442,6 +443,25 @@ Worker *Worker::createWorker(const QString &protocol, const QUrl &url, int &erro
+         return nullptr;
+     }
+ 
++#ifdef Q_OS_WASM
++    // No processes and no dynamic plugins: run a statically linked worker in a thread
++    for (const QStaticPlugin &plugin : QPluginLoader::staticPlugins()) {
++        const QJsonObject protocols = plugin.metaData().value(QLatin1String("MetaData")).toObject().value(QLatin1String("KDE-KIO-Protocols")).toObject();
++        if (!protocols.contains(protocol)) {
++            continue;
++        }
++        if (auto *factory = qobject_cast<WorkerFactory *>(plugin.instance())) {
++            auto *worker = new Worker(protocol);
++            auto *thread = new WorkerThread(worker, factory, wireThreadConnection(worker));
++            thread->start();
++            worker->setWorkerThread(thread);
++            return worker;
++        }
++    }
++    error_text = i18n("Can not find a KIO worker for protocol '%1'.", protocol);
++    error = KIO::ERR_CANNOT_CREATE_WORKER;
++    return nullptr;
++#else
+     // find the KIO worker using QPluginLoader; kioworker would do this
+     // anyway, but if it doesn't exist, we want to be able to return
+     // a useful error message immediately
+@@ -532,6 +552,7 @@ Worker *Worker::createWorker(const QString &protocol, const QUrl &url, int &erro
+     worker->setPID(pid);
+ 
+     return worker;
++#endif // Q_OS_WASM
+ }
+ 
+ #ifdef BUILD_TESTING
+diff --git a/src/kioworkers/CMakeLists.txt b/src/kioworkers/CMakeLists.txt
+index e5bfb7c..9643af5 100644
+--- a/src/kioworkers/CMakeLists.txt
++++ b/src/kioworkers/CMakeLists.txt
+@@ -1,8 +1,10 @@
+ set(ECM_TEST_NAME_PREFIX "kioworkers-")
+ 
+ add_subdirectory( file )
++if(NOT EMSCRIPTEN)
+ add_subdirectory( ftp )
+ add_subdirectory( help )
+ add_subdirectory( http )
+ add_subdirectory( remote )
+ add_subdirectory( trash )
++endif()
+diff --git a/src/kioworkers/file/CMakeLists.txt b/src/kioworkers/file/CMakeLists.txt
+index 25e9865..346a8ff 100644
+--- a/src/kioworkers/file/CMakeLists.txt
++++ b/src/kioworkers/file/CMakeLists.txt
+@@ -1,6 +1,9 @@
+ include(ConfigureChecks.cmake)
+ 
+-kcoreaddons_add_plugin(kio_file INSTALL_NAMESPACE "kf6/kio")
++if(EMSCRIPTEN)
++    set(kio_plugin_type STATIC)
++endif()
++kcoreaddons_add_plugin(kio_file ${kio_plugin_type} INSTALL_NAMESPACE "kf6/kio")
+ 
+ if(WIN32)
+     target_sources(kio_file PRIVATE
+diff --git a/src/widgets/CMakeLists.txt b/src/widgets/CMakeLists.txt
+index 8386974..0fc82f3 100644
+--- a/src/widgets/CMakeLists.txt
++++ b/src/widgets/CMakeLists.txt
+@@ -35,8 +35,8 @@ target_sources(KF6KIOWidgets PRIVATE
+   kshellcompletion.cpp
+   kurlcompletion.cpp
+   renamedialog.cpp
+-  ksslcertificatebox.cpp
+-  ksslinfodialog.cpp
++  $<$<NOT:$<BOOL:${EMSCRIPTEN}>>:ksslcertificatebox.cpp>
++  $<$<NOT:$<BOOL:${EMSCRIPTEN}>>:ksslinfodialog.cpp>
+   skipdialog.cpp
+   jobuidelegate.cpp
+   kdirlister.cpp
+@@ -59,7 +59,7 @@ target_sources(KF6KIOWidgets PRIVATE
+   kpropertiesdialog.cpp
+   kpropertiesdialogplugin.cpp
+   kpropertiesdialogbuiltin_p.cpp
+-  sslui.cpp
++  $<$<NOT:$<BOOL:${EMSCRIPTEN}>>:sslui.cpp>
+   renamefilewarningdialog.cpp
+ )
+ 
+diff --git a/src/widgets/jobuidelegate.cpp b/src/widgets/jobuidelegate.cpp
+index 5304f6e..88699fb 100644
+--- a/src/widgets/jobuidelegate.cpp
++++ b/src/widgets/jobuidelegate.cpp
+@@ -25,7 +25,9 @@
+ #include <KMessageBox>
+ #include <KSharedConfig>
+ #include <clipboardupdater_p.h>
++#ifndef Q_OS_WASM
+ #include <ksslinfodialog.h>
++#endif
+ 
+ #ifdef WITH_QTDBUS
+ #include <QDBusInterface>
+diff --git a/src/widgets/widgetsaskuseractionhandler.cpp b/src/widgets/widgetsaskuseractionhandler.cpp
+index 8a77ca1..28368e0 100644
+--- a/src/widgets/widgetsaskuseractionhandler.cpp
++++ b/src/widgets/widgetsaskuseractionhandler.cpp
+@@ -16,7 +16,9 @@
+ #include <KLocalizedString>
+ #include <KMessageDialog>
+ #include <KSharedConfig>
++#ifndef Q_OS_WASM
+ #include <KSslInfoDialog>
++#endif
+ #include <KStandardGuiItem>
+ #include <kio_widgets_debug.h>
+ 
+@@ -545,6 +547,7 @@ void KIO::WidgetsAskUserActionHandler::askIgnoreSslErrors(const QVariantMap &ssl
+ 
+ void KIO::WidgetsAskUserActionHandler::showSslDetails(const QVariantMap &sslErrorData, QWidget *parentWidget)
+ {
++#ifndef Q_OS_WASM // the browser verifies certificates
+     const QStringList sslList = sslErrorData[QLatin1String("peerCertChain")].toStringList();
+ 
+     QList<QSslCertificate> certChain;
+@@ -594,6 +597,7 @@ void KIO::WidgetsAskUserActionHandler::showSslDetails(const QVariantMap &sslErro
+ 
+         dialog->show();
+     });
++#endif
+ }
+ 
+ #include "moc_widgetsaskuseractionhandler.cpp"

@@ -1,0 +1,22 @@
+diff --git a/src/sycoca/kmemfile.cpp b/src/sycoca/kmemfile.cpp
+index 6ec5423..e98896e 100644
+--- a/src/sycoca/kmemfile.cpp
++++ b/src/sycoca/kmemfile.cpp
+@@ -14,6 +14,17 @@
+ #include <QDir>
+ #include <QFile>
+ #include <QSharedMemory>
++#ifdef Q_OS_WASM
++// System semaphores are unavailable, and only one process uses the cache
++class WasmSharedMemory : public QSharedMemory
++{
++public:
++    using QSharedMemory::QSharedMemory;
++    bool lock() { return true; }
++    bool unlock() { return true; }
++};
++#define QSharedMemory WasmSharedMemory
++#endif
+ 
+ class KMemFile::Private
+ {

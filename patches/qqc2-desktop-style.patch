@@ -1,0 +1,18 @@
+diff --git a/kirigami-plasmadesktop-integration/CMakeLists.txt b/kirigami-plasmadesktop-integration/CMakeLists.txt
+index 2c3677f..3b55d25 100644
+--- a/kirigami-plasmadesktop-integration/CMakeLists.txt
++++ b/kirigami-plasmadesktop-integration/CMakeLists.txt
+@@ -5,7 +5,12 @@ set(org.kde.desktop_SRCS
+     plasmadesktopunits.cpp
+ )
+ 
+-add_library(org.kde.desktop MODULE ${org.kde.desktop_SRCS})
++if(EMSCRIPTEN)
++    add_library(org.kde.desktop STATIC ${org.kde.desktop_SRCS})
++    target_compile_definitions(org.kde.desktop PRIVATE QT_STATICPLUGIN)
++else()
++    add_library(org.kde.desktop MODULE ${org.kde.desktop_SRCS})
++endif()
+ 
+ target_link_libraries(org.kde.desktop
+     PUBLIC

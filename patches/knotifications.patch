@@ -1,0 +1,117 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a82bdb8..09b6d50 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -76,7 +76,7 @@ endif()
+ 
+ find_package(KF6Config ${KF_DEP_VERSION} REQUIRED)
+ 
+-if (NOT APPLE AND NOT ANDROID AND NOT WIN32 AND NOT HAIKU OR (WIN32 AND NOT WITH_SNORETOAST))
++if (NOT EMSCRIPTEN AND NOT APPLE AND NOT ANDROID AND NOT WIN32 AND NOT HAIKU OR (WIN32 AND NOT WITH_SNORETOAST))
+     find_package(Qt6 ${REQUIRED_QT_VERSION} CONFIG REQUIRED DBus)
+     find_package(Canberra REQUIRED)
+     set_package_properties(Canberra PROPERTIES
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 783b19f..285230c 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -20,6 +20,10 @@ target_sources(KF6Notifications PRIVATE
+   knotificationplugin.cpp
+ )
+ 
++if (EMSCRIPTEN)
++  target_sources(KF6Notifications PRIVATE notifybybrowser.cpp)
++endif()
++
+ if (HAVE_DBUS)
+   target_sources(KF6Notifications PRIVATE
+     imageconverter.cpp #needed to marshal images for sending over dbus by NotifyByPopup
+diff --git a/src/knotificationmanager.cpp b/src/knotificationmanager.cpp
+index 3f2f16d..de8bcaa 100644
+--- a/src/knotificationmanager.cpp
++++ b/src/knotificationmanager.cpp
+@@ -32,6 +32,8 @@
+ #include "notifybymacosnotificationcenter.h"
+ #elif defined(WITH_SNORETOAST)
+ #include "notifybysnore.h"
++#elif defined(Q_OS_WASM)
++#include "notifybybrowser.h"
+ #elif defined(HAVE_DBUS)
+ #include "notifybypopup.h"
+ #include "notifybyportal.h"
+@@ -201,6 +203,8 @@ void KNotificationManager::notify(KNotification *n)
+         plugin = new NotifyBySnore(this);
+ #elif defined(Q_OS_MACOS)
+         plugin = new NotifyByMacOSNotificationCenter(this);
++#elif defined(Q_OS_WASM)
++        plugin = new NotifyByBrowser(this);
+ #elif defined(HAVE_DBUS)
+         if (portalDBusServiceExists) {
+             plugin = new NotifyByPortal(this);
+diff --git a/src/notifybybrowser.cpp b/src/notifybybrowser.cpp
+new file mode 100644
+index 0000000..e71f867
+--- /dev/null
++++ b/src/notifybybrowser.cpp
+@@ -0,0 +1,36 @@
++/*
++    SPDX-FileCopyrightText: 2026 Kdenlive WebAssembly port
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++#include "notifybybrowser.h"
++#include "knotification.h"
++#include <QPointer>
++#include <emscripten.h>
++
++NotifyByBrowser::NotifyByBrowser(QObject *parent)
++    : KNotificationPlugin(parent)
++{
++}
++
++QString NotifyByBrowser::optionName()
++{
++    return QStringLiteral("Popup");
++}
++
++void NotifyByBrowser::notify(KNotification *notification, const KNotifyConfig &)
++{
++    const QByteArray title = notification->title().toUtf8();
++    const QByteArray text = stripRichText(notification->text()).toUtf8();
++    MAIN_THREAD_EM_ASM({
++        const title = UTF8ToString($0);
++        const text = UTF8ToString($1);
++        if (Module.kdeNotify) Module.kdeNotify(title, text);
++        else if (window.Notification && Notification.permission === 'granted') new Notification(title, ({ body : text }));
++    }, title.constData(), text.constData());
++    QMetaObject::invokeMethod(this, [this, notification = QPointer<KNotification>(notification)] {
++        if (notification) {
++            finish(notification);
++        }
++    }, Qt::QueuedConnection);
++}
++#include "moc_notifybybrowser.cpp"
+diff --git a/src/notifybybrowser.h b/src/notifybybrowser.h
+new file mode 100644
+index 0000000..1f0a9db
+--- /dev/null
++++ b/src/notifybybrowser.h
+@@ -0,0 +1,19 @@
++/*
++    SPDX-FileCopyrightText: 2026 Kdenlive WebAssembly port
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++#ifndef NOTIFYBYBROWSER_H
++#define NOTIFYBYBROWSER_H
++
++#include "knotificationplugin.h"
++
++/* Shows notifications through Module.kdeNotify if the page defines it, otherwise through the browser's Notification API */
++class NotifyByBrowser : public KNotificationPlugin
++{
++    Q_OBJECT
++public:
++    explicit NotifyByBrowser(QObject *parent = nullptr);
++    QString optionName() override;
++    void notify(KNotification *notification, const KNotifyConfig &config) override;
++};
++#endif

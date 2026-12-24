@@ -1,0 +1,53 @@
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index b0a5d8a..6600bf9 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -149,6 +149,9 @@ ecm_generate_headers(KNewStuffCore_CamelCase_HEADERS
+   REQUIRED_HEADERS KNewStuffCore_HEADERS
+ )
+ 
++if(NOT BUILD_SHARED_LIBS)
++    install(TARGETS knscore_jobs_static EXPORT KF6NewStuffCoreTargets ${KF_INSTALL_TARGETS_DEFAULT_ARGS})
++endif()
+ install(TARGETS KF6NewStuffCore EXPORT KF6NewStuffCoreTargets ${KF_INSTALL_TARGETS_DEFAULT_ARGS})
+ 
+ install(
+diff --git a/src/widgets/action.cpp b/src/widgets/action.cpp
+index 44bdd92..19a8ba5 100644
+--- a/src/widgets/action.cpp
++++ b/src/widgets/action.cpp
+@@ -52,6 +52,10 @@ Action::Action(const QString &text, const QString &configFile, QObject *parent)
+         }
+         d->dialog->open();
+     });
++#ifdef Q_OS_WASM
++    // KDE Store downloads are not supported in the browser build
++    setVisible(false);
++#endif
+ }
+ 
+ Action::~Action() = default;
+diff --git a/src/widgets/button.cpp b/src/widgets/button.cpp
+index 5936111..c2abb19 100644
+--- a/src/widgets/button.cpp
++++ b/src/widgets/button.cpp
+@@ -64,11 +64,19 @@ Button::Button(const QString &text, const QString &configFile, QWidget *parent)
+     connect(this, &QAbstractButton::clicked, this, [this]() {
+         d->showDialog();
+     });
++#ifdef Q_OS_WASM
++    // KDE Store downloads are not supported in the browser build
++    setVisible(false);
++#endif
+ }
+ 
+ Button::Button(QWidget *parent)
+     : Button(i18nc("@action", "Download New Stuff…"), QString(), parent)
+ {
++#ifdef Q_OS_WASM
++    // KDE Store downloads are not supported in the browser build
++    setVisible(false);
++#endif
+ }
+ 
+ Button::~Button() = default;

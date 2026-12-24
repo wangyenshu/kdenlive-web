@@ -1,0 +1,109 @@
+diff --git a/src/corelib/kernel/qeventdispatcher_wasm.cpp b/src/corelib/kernel/qeventdispatcher_wasm.cpp
+index 2f920a8f..da91bd71 100644
+--- a/src/corelib/kernel/qeventdispatcher_wasm.cpp
++++ b/src/corelib/kernel/qeventdispatcher_wasm.cpp
+@@ -425,7 +425,7 @@ void QEventDispatcherWasm::processEventsWait()
+         auto nanoWait = m_timerInfo->timerWait();
+         std::optional<std::chrono::milliseconds> milliWait;
+         if (nanoWait.has_value())
+-            milliWait = std::chrono::duration_cast<std::chrono::milliseconds>(*nanoWait);
++            milliWait = std::chrono::ceil<std::chrono::milliseconds>(*nanoWait);
+         secondaryThreadWait(milliWait);
+     }
+ }
+@@ -455,8 +455,13 @@ bool QEventDispatcherWasm::secondaryThreadWait(std::optional<std::chrono::millis
+         return true;
+     }
+ 
+-    auto waitTime = timeout.value_or(std::chrono::milliseconds::max());
+-    bool wakeUpCalled = m_moreEvents.wait_for(lock, waitTime, [this] { return m_wakeUpCalled; });
++    // Do not use milliseconds::max() for "no timeout": wait_for() adds it to the current time, which
++    // overflows. The wait then returns immediately and the thread spins.
++    bool wakeUpCalled = true;
++    if (timeout.has_value())
++        wakeUpCalled = m_moreEvents.wait_for(lock, *timeout, [this] { return m_wakeUpCalled; });
++    else
++        m_moreEvents.wait(lock, [this] { return m_wakeUpCalled; });
+     m_wakeUpCalled = false;
+     return wakeUpCalled;
+ #else
+diff --git a/src/plugins/platforms/wasm/qwasmcssstyle.cpp b/src/plugins/platforms/wasm/qwasmcssstyle.cpp
+index 5a856615..5e78d0af 100644
+--- a/src/plugins/platforms/wasm/qwasmcssstyle.cpp
++++ b/src/plugins/platforms/wasm/qwasmcssstyle.cpp
+@@ -33,7 +33,8 @@ const char *Style = R"css(
+ 
+ .qt-decorated-window {
+     position: absolute;
+-    background-color: lightgray;
++    background-color: #31363b;
++    box-shadow: 0 0 0 1px #4d5257;
+ }
+ 
+ .qt-window {
+@@ -153,7 +154,8 @@ const char *Style = R"css(
+ 
+ .title-bar .window-name {
+     display: none;
+-    font-family: 'Lucida Grande';
++    font: 600 13px/18px 'Noto Sans', system-ui, sans-serif;
++    color: #fcfcfc;
+     white-space: nowrap;
+     user-select: none;
+     overflow: hidden;
+@@ -169,7 +171,7 @@ const char *Style = R"css(
+ }
+ 
+ .qt-decorated-window.inactive .title-bar {
+-    opacity: 0.35;
++    opacity: 0.6;
+ }
+ 
+ .title-bar div {
+@@ -210,15 +212,16 @@ const char *Style = R"css(
+ }
+ 
+ .title-bar .action-button img {
++    filter: invert(1);
+     transition: filter 0.08s ease-out;
+ }
+ 
+ .title-bar .action-button:hover img {
+-    filter: invert(0.45);
++    filter: invert(0.75);
+ }
+ 
+ .title-bar .action-button:active img {
+-    filter: invert(0.6);
++    filter: invert(0.5);
+ }
+ 
+ /* This will clip the content within 50% frame in 1x1 pixel area, preventing it
+diff --git a/src/plugins/platforms/wasm/qwasmdrag.cpp b/src/plugins/platforms/wasm/qwasmdrag.cpp
+index cd0def14..568f7438 100644
+--- a/src/plugins/platforms/wasm/qwasmdrag.cpp
++++ b/src/plugins/platforms/wasm/qwasmdrag.cpp
+@@ -14,6 +14,7 @@
+ #include <QtCore/private/qstdweb_p.h>
+ #include <QtCore/qeventloop.h>
+ #include <QtCore/qmimedata.h>
++#include <QtCore/qpointer.h>
+ #include <QtCore/qtimer.h>
+ #include <QtGui/QPainter>
+ #include <QtGui/QImage>
+@@ -113,9 +114,15 @@ Qt::DropAction QWasmDrag::drag(QDrag *drag)
+     else if (drag->pixmap().size() == QSize(0, 0))
+         drag->setPixmap(dragState->dragImage->pixmap());
+ 
++    // The window showing the drag image takes the focus and does not restore it
++    const QPointer<QWindow> previouslyFocused = QGuiApplication::focusWindow();
++
+     dragResult = QSimpleDrag::drag(drag);
+     m_dragState.reset();
+ 
++    if (previouslyFocused && QGuiApplication::focusWindow() != previouslyFocused)
++        previouslyFocused->requestActivate();
++
+     return dragResult;
+ }
+ 

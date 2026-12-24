@@ -1,0 +1,56 @@
+diff --git a/src/quick/configure.cmake b/src/quick/configure.cmake
+index 39dc658d..c0880de3 100644
+--- a/src/quick/configure.cmake
++++ b/src/quick/configure.cmake
+@@ -135,7 +135,7 @@ qt_feature("quick-pixmap-cache-threaded-download" PUBLIC
+     SECTION "Qt Quick"
+     LABEL "Threaded download in pixmap cache"
+     PURPOSE "Pixmap cache pixmap downloads on separate threads"
+-    CONDITION ( QT_FEATURE_thread ) AND ( NOT WASM )
++    CONDITION QT_FEATURE_thread
+ )
+ qt_configure_add_summary_section(NAME "Qt Quick")
+ qt_configure_add_summary_entry(ARGS "quick-animatedimage")
+diff --git a/src/quick/util/qquickpixmapcache.cpp b/src/quick/util/qquickpixmapcache.cpp
+index 40ac8af5..af51e447 100644
+--- a/src/quick/util/qquickpixmapcache.cpp
++++ b/src/quick/util/qquickpixmapcache.cpp
+@@ -51,7 +51,7 @@
+ 
+ #define PIXMAP_PROFILE(Code) Q_QUICK_PROFILE(QQuickProfiler::ProfilePixmapCache, Code)
+ 
+-#if QT_CONFIG(thread) && !defined(Q_OS_WASM)
++#if QT_CONFIG(quick_pixmap_cache_threaded_download)
+ #  define USE_THREADED_DOWNLOAD 1
+ #else
+ #  define USE_THREADED_DOWNLOAD 0
+diff --git a/src/quickwidgets/qquickwidget.cpp b/src/quickwidgets/qquickwidget.cpp
+index 8bf1e6fd..852b9367 100644
+--- a/src/quickwidgets/qquickwidget.cpp
++++ b/src/quickwidgets/qquickwidget.cpp
+@@ -301,6 +301,11 @@ void QQuickWidgetPrivate::handleWindowChange()
+ {
+     Q_Q(QQuickWidget);
+ 
++#ifdef Q_OS_WASM
++    // The scene graph recovers during the next paint, which a static scene does not request
++    QMetaObject::invokeMethod(q, "triggerUpdate", Qt::QueuedConnection);
++#endif
++
+     if (offscreenWindow->isPersistentSceneGraph()
+             && qGuiApp->testAttribute(Qt::AA_ShareOpenGLContexts)
+             && rhiConfig().api() == QPlatformBackingStoreRhiConfig::OpenGL)
+@@ -1170,6 +1175,13 @@ void QQuickWidgetPrivate::initializeWithRhi()
+                     invalidateRenderControl();
+                     deviceLost = true;
+                     this->rhi = nullptr;
++#ifdef Q_OS_WASM
++                    // The scene graph recovers during the next paint, which a static scene does not request
++                    if (!QCoreApplication::closingDown()) {
++                        Q_Q(QQuickWidget);
++                        QMetaObject::invokeMethod(q, "triggerUpdate", Qt::QueuedConnection);
++                    }
++#endif
+                 }
+             });
+         }

@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.22)
+project(WasmProcess CXX)
+set(CMAKE_AUTOMOC ON)
+find_package(Qt6 REQUIRED COMPONENTS Core)
+qt_add_library(wasm_process STATIC wasm_qprocess.cpp wasm_qprocess.h wasm_localsocket.cpp wasm_localsocket.h)
+target_link_libraries(wasm_process PUBLIC Qt6::Core)
+install(TARGETS wasm_process ARCHIVE DESTINATION lib)
+install(FILES wasm_qprocess.h wasm_localsocket.h wasm_proc_stdio.h DESTINATION include/QtCore)
