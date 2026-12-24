@@ -18,7 +18,6 @@ This package contains the modifications and build scripts for Kdenlive 26.12.0 a
 - [docs/BUILDING.md](docs/BUILDING.md): requirements, build steps and options
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): design of the port and overview of the patches
 - [docs/TESTING.md](docs/TESTING.md): browser tests and the function signature check
-- [CHANGELOG.md](CHANGELOG.md): changes between revisions
 - [web/README.md](web/README.md): user documentation, distributed with the application
 
 ## Quick start
